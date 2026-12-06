@@ -119,6 +119,13 @@ impl ViewBounds {
     }
 
     /// Lock-free snapshot; returns `None` if a writer is concurrently publishing.
+    ///
+    /// Ordering follows Boehm (2012) §4 ("Can Seqlocks Get Along with
+    /// Programming Language Memory Models?"): `s1` (`Acquire`) synchronizes
+    /// with the writer's final even `Release` store, the `Acquire` fence before
+    /// `s2` pairs with the writer's `Release` fence after the odd `seq` store so
+    /// no relaxed payload load can observe a newer write while `s2` still sees
+    /// `s1`, and `s2` itself is loaded with `Acquire`.
     #[inline]
     fn load(&self) -> Option<BoundsSnap> {
         let s1 = self.seq.load(Ordering::Acquire);
@@ -129,7 +136,7 @@ impl ViewBounds {
         let max_end = self.max_end.load(Ordering::Relaxed);
         let alias_candidates = self.alias_candidates.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
-        let s2 = self.seq.load(Ordering::Relaxed);
+        let s2 = self.seq.load(Ordering::Acquire);
         (s1 == s2).then_some(BoundsSnap { min_start, max_end, alias_candidates })
     }
 }
@@ -666,6 +673,160 @@ mod tests {
     }
 
     #[test]
+    fn holders_one_many_transitions_and_hash_collisions() {
+        use std::hash::{BuildHasher, Hash, Hasher};
+
+        // 1. Explicit Holders::One <-> Holders::Many state-machine transitions.
+        let mut v = Views::new();
+        let sec = 7usize;
+        let off = 2 * ALIAS_BLOCK as u64;
+        // 0 -> One(A)
+        v.index(0x10_0000, (ALIAS_BLOCK, sec, off), true);
+        assert_eq!(v.multi_blocks, 0);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::One(0x10_0000))));
+        // Duplicate insert on One(A) stays One(A).
+        v.index(0x10_0000, (ALIAS_BLOCK, sec, off), true);
+        assert_eq!(v.multi_blocks, 0);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::One(0x10_0000))));
+        // Removing a non-present address leaves One(A) intact.
+        v.index(0x99_0000, (ALIAS_BLOCK, sec, off), false);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::One(0x10_0000))));
+        // One(A) -> Many({A, B})
+        v.index(0x20_0000, (ALIAS_BLOCK, sec, off), true);
+        assert_eq!(v.multi_blocks, 1);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::Many(s)) if s.len() == 2));
+        // Many({A, B}) -> Many({A, B, C}) + duplicate C
+        v.index(0x30_0000, (ALIAS_BLOCK, sec, off), true);
+        v.index(0x30_0000, (ALIAS_BLOCK, sec, off), true);
+        assert_eq!(v.multi_blocks, 1);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::Many(s)) if s.len() == 3));
+        // Many({A, B, C}) -> remove B -> Many({A, C})
+        v.index(0x20_0000, (ALIAS_BLOCK, sec, off), false);
+        assert_eq!(v.multi_blocks, 1);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::Many(s)) if s.len() == 2));
+        // Many({A, C}) -> remove A -> demotes back to One(C)
+        v.index(0x10_0000, (ALIAS_BLOCK, sec, off), false);
+        assert_eq!(v.multi_blocks, 0);
+        assert!(matches!(v.by_bytes.get(&(sec, off)), Some(Holders::One(0x30_0000))));
+        // One(C) -> remove C -> key removed
+        v.index(0x30_0000, (ALIAS_BLOCK, sec, off), false);
+        assert_eq!(v.multi_blocks, 0);
+        assert!(!v.by_bytes.contains_key(&(sec, off)));
+
+        // 2. Hash bucket collisions in the `(section, offset)` index:
+        // Find distinct keys colliding modulo a power-of-two bucket mask (e.g. 64 buckets)
+        // AND insert 1,024 keys (with aliases on half of them) to exercise dense SwissTable probing.
+        let hash_key = |k: (usize, u64)| -> u64 {
+            let mut h = FastBuildHasher.build_hasher();
+            k.hash(&mut h);
+            h.finish()
+        };
+        let mut by_bucket: BTreeMap<u64, Vec<(usize, u64)>> = BTreeMap::new();
+        for s in 1..=32usize {
+            for blk in 0..32u64 {
+                let k = (s, blk * ALIAS_BLOCK as u64);
+                by_bucket.entry(hash_key(k) & 63).or_default().push(k);
+            }
+        }
+        // Every bucket modulo 64 must have multiple colliding keys.
+        let colliding_group = by_bucket.values().find(|g| g.len() >= 8).expect("pigeonhole collision").clone();
+        let table = ViewTable::new();
+        let mut r = RefViews::new();
+        for (i, &(s, off)) in colliding_group.iter().enumerate() {
+            let a = 0x10_0000_0000 + i * ALIAS_BLOCK;
+            table.insert_view(a, ALIAS_BLOCK, s, off);
+            r.insert_view(a, ALIAS_BLOCK, s, off);
+            if i % 2 == 0 {
+                let b = 0x20_0000_0000 + i * ALIAS_BLOCK;
+                table.insert_view(b, ALIAS_BLOCK, s, off);
+                r.insert_view(b, ALIAS_BLOCK, s, off);
+            }
+        }
+        for i in 0..colliding_group.len() {
+            let a = 0x10_0000_0000 + i * ALIAS_BLOCK;
+            let b = 0x20_0000_0000 + i * ALIAS_BLOCK;
+            assert_eq!(table.aliases_of_block(a), r.aliases_of_block(a));
+            assert_eq!(table.aliases_of_block(b), r.aliases_of_block(b));
+        }
+        // Remove half the colliding keys and verify the remaining colliding entries stay intact.
+        for i in (0..colliding_group.len()).step_by(2) {
+            let b = 0x20_0000_0000 + i * ALIAS_BLOCK;
+            table.views_gone(b, ALIAS_BLOCK);
+            r.views_gone(b, ALIAS_BLOCK);
+        }
+        assert_eq!(table.bounds.load().unwrap().alias_candidates, 0);
+        for i in 0..colliding_group.len() {
+            let a = 0x10_0000_0000 + i * ALIAS_BLOCK;
+            assert_eq!(table.aliases_of_block(a), r.aliases_of_block(a));
+        }
+    }
+
+    #[test]
+    fn seqlock_snapshot_never_mixes_bounds_and_alias_generations() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // Generation A: single view at [0x2_0000_0000, 0x2_0001_0000), alias_candidates == 0.
+        // Generation B: two aliased views at [0x4_0000_0000, 0x4_0001_0000) and
+        //               [0x4_0002_0000, 0x4_0003_0000) sharing (sec 77, off 0), alias_candidates == 1.
+        // Under a single writer transitioning cleanly via `views_gone` + `insert_view`,
+        // every consistent `ViewBounds::load()` snapshot MUST correspond to one exact
+        // intermediate or final state — NEVER mixing Generation A's bounds with Generation B's
+        // `alias_candidates`, or vice versa.
+        const GEN_A: usize = 0x2_0000_0000;
+        const GEN_B1: usize = 0x4_0000_0000;
+        const GEN_B2: usize = 0x4_0002_0000;
+
+        let table = Arc::new(ViewTable::new());
+        table.insert_view(GEN_A, ALIAS_BLOCK, 11, 0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let table = Arc::clone(&table);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut snaps = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(s) = table.bounds.load() {
+                        snaps += 1;
+                        // Valid states during A -> empty -> B1 -> B1+B2 -> B2 -> empty -> A:
+                        let valid = (s.min_start == usize::MAX && s.max_end == 0 && s.alias_candidates == 0)
+                            || (s.min_start == GEN_A && s.max_end == GEN_A + ALIAS_BLOCK && s.alias_candidates == 0)
+                            || (s.min_start == GEN_B1 && s.max_end == GEN_B1 + ALIAS_BLOCK && s.alias_candidates == 0)
+                            || (s.min_start == GEN_B1 && s.max_end == GEN_B2 + ALIAS_BLOCK && s.alias_candidates == 1)
+                            || (s.min_start == GEN_B2 && s.max_end == GEN_B2 + ALIAS_BLOCK && s.alias_candidates == 0);
+                        assert!(
+                            valid,
+                            "observed mixed/torn snapshot: min={:#x} max={:#x} aliases={}",
+                            s.min_start, s.max_end, s.alias_candidates
+                        );
+                    }
+                    // Also race full `aliases_of_block` and `shown`: GEN_A can NEVER appear as an alias of GEN_B1.
+                    let aliases = table.aliases_of_block(GEN_B1);
+                    assert!(aliases.is_empty() || aliases == vec![GEN_B2], "unexpected aliases for GEN_B1: {aliases:?}");
+                    let _ = table.shown(GEN_A, ALIAS_BLOCK);
+                }
+                snaps
+            }));
+        }
+
+        for _ in 0..2_000 {
+            // A -> empty -> B1 -> B1+B2
+            table.views_gone(GEN_A, ALIAS_BLOCK);
+            table.insert_view(GEN_B1, ALIAS_BLOCK, 77, 0);
+            table.insert_view(GEN_B2, ALIAS_BLOCK, 77, 0);
+            // B1+B2 -> B2 -> empty -> A
+            table.views_gone(GEN_B1, ALIAS_BLOCK);
+            table.views_gone(GEN_B2, ALIAS_BLOCK);
+            table.insert_view(GEN_A, ALIAS_BLOCK, 11, 0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            assert!(h.join().unwrap() > 0);
+        }
+    }
+
+    #[test]
     fn concurrent_seqlock_stress_no_stale_or_torn_reads() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -867,6 +1028,72 @@ mod tests {
         }
         let new_churn_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
+        // 4. Mixed read+write contention (1 writer churning remaps + 7 readers calling shown() & aliases_of_block()).
+        // Reports BOTH read-side latency and write-side cost under contention.
+        const MIXED_WRITES: usize = 2_000;
+        const MIXED_READS: usize = 200_000;
+        let run_mixed_old = || -> (f64, f64) {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let t_start = Instant::now();
+            let readers: Vec<_> = (0..7usize)
+                .map(|tid| {
+                    let old = Arc::clone(&old_table);
+                    std::thread::spawn(move || {
+                        let t_r = Instant::now();
+                        let mut acc = 0usize;
+                        for i in 0..MIXED_READS {
+                            let base = 0x2_0000_0000 + (((i + tid * 17) % VIEWS_COUNT) * 4) * ALIAS_BLOCK;
+                            acc += usize::from(old.lock().unwrap().shown(black_box(base), ALIAS_BLOCK));
+                            acc += old.lock().unwrap().aliases_of_block(black_box(base)).len();
+                        }
+                        black_box(acc);
+                        t_r.elapsed().as_secs_f64() * 1000.0
+                    })
+                })
+                .collect();
+            let t_w = Instant::now();
+            for i in 0..MIXED_WRITES {
+                let base = 0x5_0000_0000 + (i % 64) * 16 * ALIAS_BLOCK;
+                let mut old = old_table.lock().unwrap();
+                old.views_gone(base, 16 * ALIAS_BLOCK);
+                old.insert_view(base, 16 * ALIAS_BLOCK, 9, ((i % 64) * 16 * ALIAS_BLOCK) as u64);
+            }
+            let write_ms = t_w.elapsed().as_secs_f64() * 1000.0;
+            stop.store(true, Ordering::Relaxed);
+            let read_ms = readers.into_iter().map(|h| h.join().unwrap()).fold(0.0f64, f64::max);
+            let _ = t_start;
+            (read_ms, write_ms)
+        };
+        let run_mixed_new = || -> (f64, f64) {
+            let readers: Vec<_> = (0..7usize)
+                .map(|tid| {
+                    let new = Arc::clone(&new_table);
+                    std::thread::spawn(move || {
+                        let t_r = Instant::now();
+                        let mut acc = 0usize;
+                        for i in 0..MIXED_READS {
+                            let base = 0x2_0000_0000 + (((i + tid * 17) % VIEWS_COUNT) * 4) * ALIAS_BLOCK;
+                            acc += usize::from(new.shown(black_box(base), ALIAS_BLOCK));
+                            acc += new.aliases_of_block(black_box(base)).len();
+                        }
+                        black_box(acc);
+                        t_r.elapsed().as_secs_f64() * 1000.0
+                    })
+                })
+                .collect();
+            let t_w = Instant::now();
+            for i in 0..MIXED_WRITES {
+                let base = 0x5_0000_0000 + (i % 64) * 16 * ALIAS_BLOCK;
+                new_table.views_gone(base, 16 * ALIAS_BLOCK);
+                new_table.insert_view(base, 16 * ALIAS_BLOCK, 9, ((i % 64) * 16 * ALIAS_BLOCK) as u64);
+            }
+            let write_ms = t_w.elapsed().as_secs_f64() * 1000.0;
+            let read_ms = readers.into_iter().map(|h| h.join().unwrap()).fold(0.0f64, f64::max);
+            (read_ms, write_ms)
+        };
+        let (old_mix_r, old_mix_w) = run_mixed_old();
+        let (new_mix_r, new_mix_w) = run_mixed_new();
+
         println!(
             "titleviews shown() in-span ({THREADS}T x {QUERIES_PER_THREAD}): old={old_shown_ms:.2} ms -> new={new_shown_ms:.2} ms ({:.2}x)",
             old_shown_ms / new_shown_ms
@@ -880,8 +1107,16 @@ mod tests {
             old_alias_inspan_ms / new_alias_inspan_ms
         );
         println!(
-            "titleviews streaming remap churn (16-blk views x {CHURN}): old={old_churn_ms:.2} ms -> new={new_churn_ms:.2} ms ({:.2}x)",
+            "titleviews streaming remap churn (16-blk views x {CHURN}, write-only): old={old_churn_ms:.2} ms -> new={new_churn_ms:.2} ms ({:.2}x)",
             old_churn_ms / new_churn_ms
+        );
+        println!(
+            "titleviews mixed 7R+1W contention (read wall): old={old_mix_r:.2} ms -> new={new_mix_r:.2} ms ({:.2}x)",
+            old_mix_r / new_mix_r
+        );
+        println!(
+            "titleviews mixed 7R+1W contention (write wall, {MIXED_WRITES} remaps): old={old_mix_w:.2} ms -> new={new_mix_w:.2} ms ({:.2}x)",
+            old_mix_w / new_mix_w
         );
     }
 }

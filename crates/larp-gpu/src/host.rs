@@ -10417,11 +10417,12 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+            } else if list.untouched() {
+                // No draws, dispatches, copies, barriers, or deferred steps were recorded:
+                // skip submitting this empty command list to ExecuteCommandLists (same
+                // lifecycle as `released()`, kept in `runs` for normal allocator reset).
+                crate::hudless::submitted(list.take_hudless());
             } else {
-                #[cfg(feature = "diagnostics")]
-                if list.untouched() {
-                    crate::allocators::sent_untouched();
-                }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();

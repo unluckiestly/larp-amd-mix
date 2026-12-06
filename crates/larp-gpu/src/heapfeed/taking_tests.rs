@@ -28,9 +28,14 @@ fn queue(feed: &mut Feed, title: &[AtomicU8], from: usize, to: usize, made: Opti
     feed.queue(start, start + from, start + to, &mut made).map(|owed| owed.expect("no check in a test"))
 }
 
-/// What a queued copy would send.
+/// What a drained copy would send, read as plain memory: only the drain
+/// orders this read after the takers' writes.
 fn sent(upload: &Upload, q: &Queued) -> Vec<u8> {
-    upload.bytes[q.offset as usize..][..q.len as usize].iter().map(|b| b.load(SeqCst)).collect()
+    let piece = &upload.bytes[q.offset as usize..][..q.len as usize];
+    let mut bytes = vec![0; piece.len()];
+    // SAFETY: the piece's bytes; its copy is drained, so no one writes them.
+    unsafe { std::ptr::copy_nonoverlapping(piece.as_ptr().cast(), bytes.as_mut_ptr(), bytes.len()) };
+    bytes
 }
 
 /// Every idle arena but the current one is given back.
@@ -184,6 +189,57 @@ fn the_count_falls_on_every_way_out() {
     assert!(unwound.is_err() && feed.is_poisoned());
     ended("unwound under the lock");
 }
+
+/// Many takers end before one drain, which then reads what each of them wrote.
+/// The writes and the reads are plain and the threads share nothing else that
+/// orders them: the count alone does, for every taker and not only the last.
+/// Processors of this kind hide a missing order; Miri does not (`cargo miri
+/// test -p larp-gpu --lib every_takers_plain_writes`).
+#[test]
+fn a_drain_sees_every_takers_plain_writes() {
+    const TAKERS: usize = 4;
+    const LEN: usize = 64;
+    for round in 0..if cfg!(miri) { 2 } else { 500 } {
+        let feed = Mutex::new(Feed::new());
+        let unfinished = Unfinished::new();
+        let titles: Vec<_> = (0..TAKERS).map(|t| title(LEN, (round + t + 1) as u8)).collect();
+        let mut uploads = Vec::new();
+        std::thread::scope(|s| {
+            // All begun, then all let go: they end in any order.
+            let mut held = feed.lock().unwrap();
+            for title in &titles {
+                let (made, upload) = fake::own(LEN as u64);
+                uploads.push(upload);
+                let owed = queue(&mut held, title, 0, LEN, Some(made)).ok().unwrap();
+                let taking = Sent(unfinished.begin(&mut held, owed));
+                s.spawn(move || {
+                    let taking = taking;
+                    let Sent(taking) = taking;
+                    if cfg!(miri) {
+                        // SAFETY: the title's bytes and the piece's, both of
+                        // `len` bytes (the copy routine is assembly).
+                        taking.take_by(|src, dst, len| unsafe {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst, len)
+                        });
+                    } else {
+                        taking.take();
+                    }
+                });
+            }
+            let queued = held.drain(&unfinished, Vec::new(), 0);
+            // Before the threads are joined, which would order it all.
+            for (t, (q, upload)) in queued.iter().zip(&uploads).enumerate() {
+                assert_eq!(sent(upload, q), [(round + t + 1) as u8; LEN]);
+            }
+        });
+    }
+}
+
+/// A taking handed to another thread, as no announcement does.
+struct Sent<'a>(Taking<'a>);
+
+// SAFETY: its upload memory is written by whoever has it, and no one else.
+unsafe impl Send for Sent<'_> {}
 
 /// Two announcements of the same bytes, the first taken last: the queue keeps
 /// the order of the places, each copy holds the bytes as they were when it

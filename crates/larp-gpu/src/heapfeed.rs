@@ -287,13 +287,15 @@ static QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+/// memory that faulted and went through the kernel; and with debug logging
+/// nanoseconds the feed's lock was held by announcements, and nanoseconds
+/// drains waited under it for bytes still being taken ([`Feed::drain`]).
+static COUNTS: [AtomicU64; 2 * EVENTS + 7] = [const { AtomicU64::new(0) }; 2 * EVENTS + 7];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
+const HELD_NS: usize = 2 * EVENTS + 5;
+const DRAIN_NS: usize = 2 * EVENTS + 6;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -377,7 +379,10 @@ impl Taking<'_> {
 
 impl Drop for Taking<'_> {
     fn drop(&mut self) {
-        self.counted.0.fetch_sub(1, Ordering::Release);
+        // Each ending is published to the wait that reads 0, not only the
+        // last: the count changes by read-modify-writes alone, which carry
+        // every release on to it.
+        self.counted.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -429,7 +434,11 @@ impl Feed {
     /// place a piece stops waiting in its arena: first every [`Taking`] of
     /// `unfinished` has ended, and with the lock held none begins.
     fn drain(&mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64) -> Vec<Queued> {
+        let began = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         unfinished.wait();
+        if let Some(began) = began {
+            count(DRAIN_NS, began.elapsed().as_nanos() as u64);
+        }
         QUEUED.store(0, Ordering::Release);
         let queued = std::mem::replace(&mut self.queued, next);
         for q in &queued {
@@ -688,7 +697,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let taking = owed.map(|owed| UNFINISHED.begin(&mut feed, owed));
         drop(feed);
         if let Some(held) = held {
-            count(HELD_US, held.elapsed().as_micros() as u64);
+            count(HELD_NS, held.elapsed().as_nanos() as u64);
         }
         if let Some(taking) = taking {
             taking.take();
@@ -1624,7 +1633,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 7] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
@@ -1649,7 +1658,7 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.1} microseconds, and by submissions waiting for bytes still being taken {:.1}; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1673,7 +1682,8 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        n(c[HELD_NS]) / 1000.0,
+        n(c[DRAIN_NS]) / 1000.0,
         n(c[FAULTED]),
     );
     lie_line(frames);

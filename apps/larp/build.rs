@@ -117,6 +117,9 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
+    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
+        command.arg("-DLARP_RT_COUNTS");
+    }
     let run = command
         .arg(from)
         .arg("-Fo")

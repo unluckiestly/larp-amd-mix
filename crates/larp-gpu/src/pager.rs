@@ -466,6 +466,25 @@ struct State {
     counted: u64,
 }
 
+/// Settles resting blocks in place, keeping the vector's allocation for later waits.
+fn settle_resting(
+    resting: &mut Vec<(u32, usize, u32)>,
+    mut written: impl FnMut(u32, usize) -> bool,
+    mut release: impl FnMut(u32, usize, u32),
+) {
+    let mut i = 0;
+    while i < resting.len() {
+        let (page, order, committed) = resting[i];
+        if written(page, order) {
+            i += 1;
+        } else {
+            // Resting ranges are independent; their order does not affect release.
+            resting.swap_remove(i);
+            release(page, order, committed);
+        }
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -501,9 +520,13 @@ impl State {
     /// `page`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
     fn written(&self, page: u32, order: usize) -> bool {
+        Self::written_at(self.base, page, order)
+    }
+
+    fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(self.address(page), PAGE << order);
+        let written = f(base + page as usize * PAGE, PAGE << order);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -524,18 +547,16 @@ impl State {
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        if self.resting.is_empty() {
-            return;
-        }
-        let resting = std::mem::take(&mut self.resting);
-        for (page, order, committed) in resting {
-            if self.written(page, order) {
-                self.resting.push((page, order, committed));
-            } else {
-                self.decommit(page, committed);
-                self.buddy.give(page, order);
-            }
-        }
+        let base = self.base;
+        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        settle_resting(
+            resting,
+            |page, order| Self::written_at(base, page, order),
+            |page, order, committed| {
+                Self::decommit_at(base, page, committed);
+                buddy.give(page, order);
+            },
+        );
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -567,10 +588,14 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
+        Self::decommit_at(self.base, page, pages);
+    }
+
+    fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
@@ -1097,5 +1122,38 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
+        let mut resting = Vec::with_capacity(8);
+        resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
+        let capacity = resting.capacity();
+        let mut released = [0u32; 2];
+        let mut released_count = 0;
+
+        settle_resting(
+            &mut resting,
+            |page, _| page % 2 == 0,
+            |page, _, _| {
+                released[released_count] = page;
+                released_count += 1;
+            },
+        );
+
+        released.sort_unstable();
+        assert_eq!(released, [1, 3]);
+        assert_eq!(resting.len(), 2);
+        assert!(resting.iter().all(|(page, _, _)| page % 2 == 0));
+        assert_eq!(resting.capacity(), capacity);
+
+        for _ in 0..32 {
+            settle_resting(
+                &mut resting,
+                |_, _| true,
+                |_, _, _| panic!("in-flight entries must remain"),
+            );
+            assert_eq!(resting.capacity(), capacity);
+        }
     }
 }

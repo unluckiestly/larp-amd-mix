@@ -625,18 +625,14 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
-/// (`LARP_D3D12_GBV` with the debug layer; `crate::host`). Validation
+/// (`LARP_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
 /// patches every shader, a pipeline's first use then takes a third of a
 /// second to a second with no title thread in [`wait_for`], and the
 /// world's first frame outlasts the watchdog's 30 seconds (one run
 /// was ended by the watchdog). A frame's time under validation
 /// says nothing the watchdog should judge.
 fn feeds_always() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DEBUG").is_some()
-            && std::env::var_os("LARP_D3D12_GBV").is_some()
-    })
+    crate::host::d3d12_gbv_on()
 }
 
 /// Title threads waiting in [`wait_for`] now.

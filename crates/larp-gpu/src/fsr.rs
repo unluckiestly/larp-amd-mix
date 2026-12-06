@@ -419,6 +419,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).

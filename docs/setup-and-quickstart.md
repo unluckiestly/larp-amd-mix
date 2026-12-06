@@ -88,6 +88,8 @@ pipelines: every queued one is made, the title gets its input
 ```
 your controller, keyboard, and mouse will immediately work!
 
+Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
+
 ---
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`

@@ -366,11 +366,19 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+}
+
+/// Each trigger's effect: the title's own (from the hook) when it has one on
+/// that trigger, else the level `SetRumble` carries for it. The title keeps
+/// an effect until it changes or releases it, so an effect on one trigger
+/// must not hide the other trigger's level.
+fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
+    let pick = |own: Trigger, level: Trigger| if own[0] != 0 { own } else { level };
+    Triggers {
+        left: pick(built.left, levels.left),
+        right: pick(built.right, levels.right),
     }
-    lock_triggers(&LEVELS)
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -1765,6 +1773,23 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// An effect the title keeps on one trigger leaves the other trigger
+    /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
+    #[test]
+    fn an_effect_on_one_trigger_leaves_the_other_to_its_level() {
+        use super::{Triggers, per_trigger};
+        let mut weapon = [0u8; 11];
+        weapon[..4].copy_from_slice(&[0x25, 0x44, 0x00, 0x07]);
+        let mut level = [0u8; 11];
+        level[0] = 0x26;
+        level[9] = 40;
+        let built = Triggers { left: [0; 11], right: weapon };
+        let levels = Triggers { left: level, right: level };
+        assert_eq!(per_trigger(built, levels), Triggers { left: level, right: weapon });
+        assert_eq!(per_trigger(Triggers::default(), levels), levels, "no effect: the levels");
+        assert_eq!(per_trigger(built, Triggers::default()), built, "no level: the effects");
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};

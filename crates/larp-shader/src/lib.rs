@@ -54,6 +54,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/uniform.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -102,4 +103,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_UNIFORM_LOADS",
 ];

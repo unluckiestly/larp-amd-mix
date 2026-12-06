@@ -74,14 +74,15 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), whether AMD BVH atomic fences are active, and the
         // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
-        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says.
+        // `LARP_JOIN_EDGES`, `LARP_UNIFORM_LOADS`): their names in `SWITCHES`
+        // below see only what the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::uniform_loads()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

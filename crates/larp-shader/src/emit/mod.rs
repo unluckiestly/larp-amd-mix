@@ -233,6 +233,20 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+/// `LARP_UNIFORM_LOADS`: in a compute program, each 32-bit element a buffer or texture read
+/// gives at a wave-uniform place goes through `WaveReadLaneFirst` at once
+/// ([`bitcode::Module::first_lane_loads`]), so that the AMD compiler keeps it, and what is
+/// computed from it, in scalar registers as the console's did (CS 6697dff1 198 -> 192 VGPRs,
+/// 7 -> 8 waves). Exact: a place is taken as uniform only where the module proves it (the
+/// lanes that run the read together read the same bytes). On by default on Windows (measured
+/// on an RX 7900 XT), off under Wine (never measured under vkd3d-proton); `0` / `1` say
+/// otherwise. Part of the translation: the shader cache keys on it ([`crate::SWITCHES`], and
+/// its value as this host takes it). Ported from cool_fox 1e316adbe.
+pub fn uniform_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_UNIFORM_LOADS"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

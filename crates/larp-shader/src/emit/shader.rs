@@ -841,6 +841,17 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // (`LARP_UNIFORM_LOADS`: before the clean-up, which takes away the
+        // first-lane reads nothing reads; compute programs only, as measured:
+        // in 3 of the 9 pixel programs cool_fox changed, the driver's code
+        // ran fewer waves)
+        if self.threads.is_some()
+            && self.mesh.is_none()
+            && super::uniform_loads()
+            && self.m.first_lane_loads() > 0
+        {
+            self.flags |= flags::WAVE_OPS;
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

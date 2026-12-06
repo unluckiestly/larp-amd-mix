@@ -67,7 +67,7 @@ const MALFORMED: Why = "lane pairs: the paired module is not well formed";
 
 /// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
 /// `usize::MAX` for nodes not reached).
-fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
+pub(super) fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
     let n = succ.len();
     let mut seen = vec![false; n];
     let mut post = Vec::new();
@@ -444,7 +444,7 @@ impl Module {
     }
 
     /// The declaration of `dx.op.<name>` returning `ret` for `params` after the code.
-    fn dx_func(&mut self, name: &str, attr: Attr, ret: Ty, params: &[Ty]) -> u32 {
+    pub(super) fn dx_func(&mut self, name: &str, attr: Attr, ret: Ty, params: &[Ty]) -> u32 {
         let i32t = self.int(32);
         let mut all = vec![i32t];
         all.extend_from_slice(params);

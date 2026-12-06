@@ -281,8 +281,8 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Whether copies are queued (asked at every submission).
-static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Number of copies queued (asked at every submission).
+static QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -348,12 +348,12 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
+            QUEUED.store(self.queued.len(), Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-        QUEUED.store(true, Ordering::Release);
+        QUEUED.store(self.queued.len(), Ordering::Release);
         Ok(())
     }
 }
@@ -1609,6 +1609,11 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
+    QUEUED.load(Ordering::Acquire) != 0
+}
+
+/// Number of fed-heap copies currently queued for the next send.
+pub(crate) fn queued_len() -> usize {
     QUEUED.load(Ordering::Acquire)
 }
 
@@ -1617,7 +1622,7 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
+        QUEUED.store(0, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
@@ -1641,7 +1646,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
+        QUEUED.store(0, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);

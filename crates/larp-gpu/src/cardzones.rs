@@ -366,6 +366,9 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Sent at the front of its submission's lists on the graphics queue
+    /// (ahead of every title list and prelude, in the submission's own send).
+    prefix: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
@@ -392,6 +395,16 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    layer_inner(list, ahead, false, name);
+}
+
+/// [`layer`] for a layer list batched into the front of the graphics
+/// submission's own `ExecuteCommandLists` (before `runs[0]` and its preludes).
+pub(crate) fn layer_prefix(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    layer_inner(list, false, true, name);
+}
+
+fn layer_inner(list: &ID3D12GraphicsCommandList, ahead: bool, prefix: bool, name: &'static str) {
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -405,11 +418,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, prefix: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.prefix, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, prefix, prefix.then_some(0));
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -544,7 +558,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead, !l.prefix));
     layers
 }
 

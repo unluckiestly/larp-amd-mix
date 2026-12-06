@@ -3990,6 +3990,32 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
+/// Non-readback uploads waiting in [`OWNED_SENDS`], taken early by submission
+/// `number` so `copy_queue` DMA overlaps with CPU list preparation. Readback
+/// uploads stay queued for [`owned_sends`] and keep [`OWNED_WAITING`] set.
+pub(crate) fn owned_sends_upload(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.sends.is_empty() {
+        OWNED_WAITING.store(false, Ordering::Release);
+        return Vec::new();
+    }
+    let mut uploads = Vec::new();
+    let mut keep = Vec::new();
+    for send in std::mem::take(&mut s.sends) {
+        if send.copy.readback().is_some() {
+            keep.push(send);
+        } else {
+            uploads.push(send);
+        }
+    }
+    s.sends = keep;
+    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
+    for send in &uploads {
+        s.staging.taken(send.arena, number);
+    }
+    uploads
+}
+
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers_mut();

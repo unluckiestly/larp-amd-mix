@@ -9,7 +9,7 @@
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
 //! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the
-//! arenas are written only under it.
+//! arenas are cut only under it.
 //!
 //! The lock protects the arenas; the host's call that makes upload memory is
 //! made with no lock held, since the submitting thread waits for the users'
@@ -23,7 +23,10 @@
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! copy holds later bytes whichever threads make them. The fed heap reads
+//! the bytes after that section instead, and marks no piece taken while
+//! bytes are still being read (`crate::heapfeed`, `Feed`): an arena a piece
+//! waits in is neither cut from again nor given back.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 

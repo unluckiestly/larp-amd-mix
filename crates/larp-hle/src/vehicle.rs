@@ -88,7 +88,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
-/// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
+/// The image, once it is known to be build 1.0.2.1 (0: unsupported build).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
@@ -201,16 +201,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        // Always record the image base on build 1.0.2.1 so read-only queries like
+        // `seat()` work for controller users even when no vehicle hook is active.
+        BASE.store(base, Ordering::Release);
+    }
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+    if BASE.load(Ordering::Acquire) == 0 {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
         );
         return;
     }
-    BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -356,8 +360,7 @@ fn in_play(base: usize) -> bool {
     }
 }
 
-/// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// Where the local player sits: `Seat::None` on foot, out of play, or on unsupported builds.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);

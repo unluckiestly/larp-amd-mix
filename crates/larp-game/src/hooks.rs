@@ -2008,6 +2008,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        // push rsi; push rbx; sub rsp, 0x98.
+        finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
+        vfov_at: 0x70,
+        fov_mult_at: 0x4464,
+        zoom_x_at: 0x1B20,
     }),
 }];
 
@@ -2019,18 +2024,10 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// +0xBEE) leaves the camera at the hips; the class
 /// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
 ///
-/// Its field of view stays the title's (issue #490): the hook holds a view
-/// mode and reaches nothing of the camera picked. The one field of view
-/// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
-/// a copy the title has made by then: nothing is known to make a
-/// projection from it, and a value there other than the upscaler
-/// dispatch's has frame generation leave the frame out
-/// (`larp_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
-/// or its metadata, holds the field of view its frame is made from, on the
-/// camera thread; and whether on foot and at the wheel it is the same
-/// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
-/// own options is on). Written there, the record and the dispatch follow
-/// by the title's own path.
+/// Its field of view (issue #490) is written at `cam + vfov_at` inside the
+/// first-person modular camera's finalize routine (`finalize`, on the title's
+/// camera thread), before the title builds projection matrices or dispatches
+/// upscalers and frame generation.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// The camera selector, on the title's camera thread: it picks the
@@ -2043,6 +2040,15 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    /// Finalize routine for the first-person modular camera (`rcx` is the
+    /// camera object). Writes vertical FOV in degrees to `rcx + vfov_at`.
+    pub finalize: Function,
+    /// Byte offset of the vertical FOV `f32` (in degrees) on the camera object.
+    pub vfov_at: usize,
+    /// Byte offset of the camera's FOV multiplier `f32` (`~1.0` when unzoomed hipfire).
+    pub fov_mult_at: usize,
+    /// Byte offset of the horizontal zoom look scale `f32` (`~1.0` when unzoomed).
+    pub zoom_x_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

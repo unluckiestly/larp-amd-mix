@@ -29,6 +29,15 @@ pub(crate) fn fast_heap_tables() -> bool {
     env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
+/// `LARP_HEAP_PASS_FAST` (on by default, `=0` turns it off): the heap pass (`crate::draw`) finds the watches a
+/// change meets through a sorted index instead of a scan of all of them, and keeps the list of copy spans
+/// between passes.
+#[inline]
+pub(crate) fn heap_pass_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_PASS_FAST", "heap pass sorted watch index")
+}
+
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

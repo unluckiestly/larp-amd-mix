@@ -21,6 +21,8 @@
 //
 
 #include "D3D12MemAlloc.h"
+// LARP_TEX_PRERESERVE: non-zero when a new block takes the heap made ahead (set from shim.cpp).
+extern "C" { unsigned long larp_d3d12ma_ready_on = 0; }
 
 #include <combaseapi.h>
 #include <mutex>
@@ -5470,6 +5472,8 @@ public:
     UINT64 GetSize() const { return m_Size; }
     UINT GetId() const { return m_Id; }
     ID3D12Heap* GetHeap() const { return m_Heap; }
+    // A heap made ahead, off every lock: Init takes it instead of making one.
+    void SetPreset(ID3D12Heap* heap) { m_Preset = heap; }
 
 protected:
     AllocatorPimpl* const m_Allocator;
@@ -5482,6 +5486,7 @@ protected:
 
 private:
     ID3D12Heap* m_Heap = NULL;
+    ID3D12Heap* m_Preset = NULL;
 
     D3D12MA_CLASS_NO_COPY(MemoryBlock)
 };
@@ -5840,7 +5845,14 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    // LARP_TEX_PRERESERVE: makes the heap for the next new block with no lock of the pool held (1: made, 0: one is
+    // there already or it could not be made), and the block that is made takes it (CreateBlock).
+    UINT32 MakeReady();
+
 private:
+    ID3D12Heap* TakeReady(UINT64 size);
+    SRWLOCK m_ReadyLock = SRWLOCK_INIT;
+    ID3D12Heap* m_Ready = NULL;
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
     const D3D12_HEAP_FLAGS m_HeapFlags;
@@ -8424,6 +8436,15 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
 {
     D3D12MA_ASSERT(m_Heap == NULL && m_Size > 0);
 
+    if (m_Preset)
+    {
+        m_Heap = m_Preset;
+        m_Preset = NULL;
+        m_Allocator->m_Budget.AddBlock(
+            m_Allocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), m_Size);
+        return S_OK;
+    }
+
     D3D12_HEAP_DESC heapDesc = {};
     heapDesc.SizeInBytes = m_Size;
     heapDesc.Properties = m_HeapProps;
@@ -8628,6 +8649,11 @@ BlockVector::BlockVector(
 
 BlockVector::~BlockVector()
 {
+    if (m_Ready)
+    {
+        m_Ready->Release();
+        m_Ready = NULL;
+    }
     for (size_t i = m_Blocks.size(); i--; )
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), m_Blocks[i]);
@@ -9083,6 +9109,45 @@ HRESULT BlockVector::CommitAllocationRequest(
     return S_OK;
 }
 
+ID3D12Heap* BlockVector::TakeReady(UINT64 size)
+{
+    if (!larp_d3d12ma_ready_on || size != m_PreferredBlockSize) return NULL;
+    AcquireSRWLockExclusive(&m_ReadyLock);
+    ID3D12Heap* heap = m_Ready;
+    m_Ready = NULL;
+    ReleaseSRWLockExclusive(&m_ReadyLock);
+    return heap;
+}
+
+UINT32 BlockVector::MakeReady()
+{
+    AcquireSRWLockShared(&m_ReadyLock);
+    const bool there = m_Ready != NULL;
+    ReleaseSRWLockShared(&m_ReadyLock);
+    if (there) return 0;
+    D3D12_HEAP_DESC heapDesc = {};
+    heapDesc.SizeInBytes = m_PreferredBlockSize;
+    heapDesc.Properties = m_HeapProps;
+    heapDesc.Alignment = HeapFlagsToAlignment(m_HeapFlags, m_DenyMsaaTextures);
+    heapDesc.Flags = m_HeapFlags;
+    ID3D12Heap* heap = NULL;
+    HRESULT hr;
+#ifdef __ID3D12Device4_INTERFACE_DEFINED__
+    if (m_hAllocator->GetDevice4())
+        hr = m_hAllocator->GetDevice4()->CreateHeap1(&heapDesc, m_ProtectedSession, D3D12MA_IID_PPV_ARGS(&heap));
+    else
+#endif
+        hr = m_ProtectedSession == NULL ? m_hAllocator->GetDevice()->CreateHeap(&heapDesc, D3D12MA_IID_PPV_ARGS(&heap)) : E_NOINTERFACE;
+    if (FAILED(hr)) return 0;
+    m_hAllocator->SetResidencyPriority(heap, m_ResidencyPriority);
+    AcquireSRWLockExclusive(&m_ReadyLock);
+    ID3D12Heap* old = m_Ready;
+    m_Ready = heap;
+    ReleaseSRWLockExclusive(&m_ReadyLock);
+    if (old) old->Release();
+    return 1;
+}
+
 HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
     size_t* pNewBlockIndex)
@@ -9094,6 +9159,7 @@ HRESULT BlockVector::CreateBlock(
         m_HeapFlags,
         blockSize,
         m_NextBlockId++);
+    if (ID3D12Heap* ready = TakeReady(blockSize)) pBlock->SetPreset(ready);
     HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
     if (FAILED(hr))
     {
@@ -10148,6 +10214,11 @@ DefragmentationContext::~DefragmentationContext()
 POOL_DESC Pool::GetDesc() const
 {
     return m_Pimpl->GetDesc();
+}
+
+UINT32 Pool::LarpMakeReady()
+{
+    return m_Pimpl->GetBlockVector()->MakeReady();
 }
 
 void Pool::GetStatistics(Statistics* pStats)

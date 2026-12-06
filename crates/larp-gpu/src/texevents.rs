@@ -426,6 +426,8 @@ const MIP_HANDLE: usize = 3;
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
 pub(crate) struct Hosted {
+    /// `LARP_TEX_PLACE_AHEAD`: where its making ahead is ([`AHEAD_NONE`] .. [`AHEAD_DONE`]).
+    ahead: std::sync::atomic::AtomicU8,
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
@@ -510,6 +512,7 @@ impl Hosted {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
+            ahead: Default::default(),
             desc,
             title: shape.desc,
             made: OnceLock::new(),
@@ -528,7 +531,9 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let hosted = Hosted::make(shape, MIP_HANDLE).map(Arc::new)?;
+        ahead_send(&hosted);
+        Some(hosted)
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -576,14 +581,18 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
+                crate::texheap::clear_placed_bytes();
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
+                // The size the allocator placed it with, if it left one (`LARP_TEX_SIZE_ONCE`); else asked here.
+                let placed = crate::texheap::take_placed_bytes();
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    let bytes = placed.unwrap_or_else(|| host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes);
+                    (made, bytes)
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -674,6 +683,61 @@ impl Drop for Hosted {
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
         crate::host::retire(texture);
+    }
+}
+
+/// `LARP_TEX_PLACE_AHEAD` (on by default while PRERESERVE is on, `=0` turns it off): a mip handle's texture is made by one of two background threads from the
+/// moment it is described (`Hosted::for_handle`), not by the drain that first needs it (`Host::mips_send`: a
+/// burst of streaming makes ~90 textures there, ~20 µs each, on the submit thread). The drain finds it made, or,
+/// if it comes first, makes it itself (`Hosted::texture` makes it once, whoever asks first; one that asks while
+/// another makes it waits). A texture is made only if the card's budget allows a heap more
+/// (`crate::cardmem::may_grow`) and something besides the queue still holds it. Up to 64 wait in the queue; a
+/// description that finds it full is made by the drain as before.
+pub(crate) fn ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_TEX_PLACE_AHEAD") {
+        Ok(v) => !matches!(v.as_str(), "0" | "off" | ""),
+        // Unset: follows PRERESERVE, so the threads do not contend on the pool mutex without it.
+        Err(_) => crate::texheap::prereserve(),
+    })
+}
+
+const AHEAD_NONE: u8 = 0;
+const AHEAD_QUEUED: u8 = 1;
+const AHEAD_MAKING: u8 = 2;
+const AHEAD_DONE: u8 = 3;
+
+fn ahead_send(hosted: &Arc<Hosted>) {
+    if !ahead_on() {
+        return;
+    }
+    static QUEUE: OnceLock<std::sync::mpsc::SyncSender<Arc<Hosted>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(64);
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name(format!("textures ahead {i}")).spawn(move || {
+                loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(hosted) = next else { return };
+                    // Someone besides the queue holds it, and the card has room: else the drain makes it if it ever does.
+                    let held = Arc::strong_count(&hosted) > 1;
+                    let may = held && crate::cardmem::may_grow(crate::texheap::BLOCK);
+                    if may && hosted.ahead.compare_exchange(AHEAD_QUEUED, AHEAD_MAKING, Relaxed, Relaxed).is_ok() {
+                        let _ = hosted.texture(Maker::Thread);
+                        hosted.ahead.store(AHEAD_DONE, Relaxed);
+                    } else {
+                        let _ = hosted.ahead.compare_exchange(AHEAD_QUEUED, AHEAD_NONE, Relaxed, Relaxed);
+                    }
+                }
+            });
+        }
+        tx
+    });
+    hosted.ahead.store(AHEAD_QUEUED, Relaxed);
+    if queue.try_send(hosted.clone()).is_err() {
+        hosted.ahead.store(AHEAD_NONE, Relaxed);
     }
 }
 

@@ -1013,6 +1013,9 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    /// larp: makes, off every lock of the pool, the heap that the next new block takes (1: made, 0: not).
+    UINT32 LarpMakeReady();
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

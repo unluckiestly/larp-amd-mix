@@ -57,6 +57,8 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_prereserve(on: u32);
+    fn larp_d3d12ma_size_once(on: u32);
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -117,7 +119,11 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    init_switches();
     let allocator = allocator(host)?;
+    if prereserve() {
+        spare_thread(allocator);
+    }
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
@@ -158,8 +164,52 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    if size_once() {
+        PLACED_BYTES.set(bytes);
+    }
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+/// `LARP_TEX_SIZE_ONCE` (on by default, `=0` turns it off): a placed texture's size is asked of the device once per description
+/// (the allocator's asks go through a cache) and `texture` leaves the size it placed it with for the caller
+/// ([`take_placed_bytes`]), which no longer asks again.
+pub(crate) fn size_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on("LARP_TEX_SIZE_ONCE"))
+}
+
+thread_local! {
+    /// The bytes the last `texture` of this thread placed a texture with (0: none).
+    static PLACED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Forgets the size left by a `texture` (call before one that may place nothing).
+pub(crate) fn clear_placed_bytes() {
+    PLACED_BYTES.set(0);
+}
+
+/// The size the last `texture` on this thread placed its texture with, once.
+pub(crate) fn take_placed_bytes() -> Option<u64> {
+    Some(PLACED_BYTES.replace(0)).filter(|&b| b != 0)
+}
+
+/// Sets the allocator's switches, once, before the first texture.
+fn init_switches() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: plain stores of words read by the allocator; set before the first texture.
+        unsafe {
+            larp_d3d12ma_prereserve(u32::from(prereserve()));
+            larp_d3d12ma_size_once(u32::from(size_once()));
+        }
+        if prereserve() {
+            tracing::info!("placed textures: a heap is made ahead for each pool's next block (LARP_TEX_PRERESERVE)");
+        }
+        if size_once() {
+            tracing::info!("placed textures: the device's size for a description is asked once (LARP_TEX_SIZE_ONCE)");
+        }
+    });
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -188,4 +238,49 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+unsafe extern "C" {
+    fn larp_d3d12ma_ready(heaps: *mut c_void, which: i32) -> u32;
+}
+
+/// A switch that is on unless set to `0`/`off`/empty.
+fn flag_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| !matches!(v.as_str(), "0" | "off" | ""))
+}
+
+/// `LARP_TEX_PRERESERVE` (on by default, `=0` or `off` turns it off): a thread keeps one heap of each pool made
+/// ahead, so that the texture that finds no room in the others (the title's render thread, or the submit thread
+/// through the drain's `texture`) does not wait for the system to make a 64 MiB heap (`CreateHeap`: tens to
+/// hundreds of ms on the submitting thread). The heap is made by that thread with no lock of the pool held and
+/// handed to the next new block of the pool, whenever the card's budget allows one more
+/// (`crate::cardmem::may_grow`). One heap in flight at a time.
+pub(crate) fn prereserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on("LARP_TEX_PRERESERVE"))
+}
+
+/// Made once, from the first texture's allocator.
+fn spare_thread(allocator: &'static Allocator) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("texture heaps ahead".into()).spawn(move || {
+            let mut made = 0u64;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                if !crate::cardmem::may_grow(BLOCK) {
+                    continue;
+                }
+                for which in 0..3 {
+                    // SAFETY: the allocator lives for the run; its pools lock for themselves.
+                    if unsafe { larp_d3d12ma_ready(allocator.0, which) } != 0 {
+                        made += 1;
+                        if made <= 3 || made % 50 == 0 {
+                            tracing::info!(made, which, "placed textures: a heap made ahead");
+                        }
+                    }
+                }
+            }
+        });
+    });
 }

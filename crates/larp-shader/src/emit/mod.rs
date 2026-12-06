@@ -261,6 +261,8 @@ pub fn uniform_loads() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

@@ -284,10 +284,97 @@ impl Drop for Staged {
 /// while it looks): when it lets go, the set ends, its slots answering no
 /// more, and its slots, views and resources wait together as a staged
 /// view does ([`retire`]).
+/// Lock-free monotonic per-`FrameSet` range filter updated with `SeqCst`
+/// before a view is pushed into [`SetInner`]. Allows [`changed`] to skip
+/// locking `set.inner` whenever `[start, end)` cannot overlap any view in the
+/// set, avoiding O(T × N) pointer-chasing scans while `shadow.rs` holds
+/// `BUFFERS.write()`.
+struct RangeFilter {
+    min: AtomicU64,
+    max: AtomicU64,
+    /// 256-bit bloom filter over 64 KiB aligned blocks (`addr >> 16`).
+    bloom: [AtomicU64; 4],
+    /// Set if any recorded view spans more than `BLOOM_MAX_BLOCKS` blocks,
+    /// falling back to `(min, max)` bounds.
+    wide: AtomicBool,
+}
+
+impl RangeFilter {
+    const BLOCK_SHIFT: u32 = 16;
+    const BLOOM_MAX_BLOCKS: u64 = 8;
+    const QUERY_MAX_BLOCKS: u64 = 64;
+
+    const fn new() -> Self {
+        Self {
+            min: AtomicU64::new(u64::MAX),
+            max: AtomicU64::new(0),
+            bloom: [const { AtomicU64::new(0) }; 4],
+            wide: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn block_bit(block: u64) -> (usize, u64) {
+        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        ((h >> 6) as usize, 1u64 << (h & 63))
+    }
+
+    fn record(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        if start < self.min.load(SeqCst) {
+            self.min.fetch_min(start, SeqCst);
+        }
+        if end > self.max.load(SeqCst) {
+            self.max.fetch_max(end, SeqCst);
+        }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::BLOOM_MAX_BLOCKS {
+            if !self.wide.load(SeqCst) {
+                self.wide.store(true, SeqCst);
+            }
+            return;
+        }
+        if self.wide.load(Relaxed) {
+            return;
+        }
+        for b in first..=last {
+            let (word, bit) = Self::block_bit(b);
+            if self.bloom[word].load(SeqCst) & bit == 0 {
+                self.bloom[word].fetch_or(bit, SeqCst);
+            }
+        }
+    }
+
+    fn may_meet(&self, start: u64, end: u64) -> bool {
+        if self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
+            return false;
+        }
+        if self.wide.load(SeqCst) {
+            return true;
+        }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::QUERY_MAX_BLOCKS {
+            return true;
+        }
+        for b in first..=last {
+            let (word, bit) = Self::block_bit(b);
+            if self.bloom[word].load(SeqCst) & bit != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    filter: RangeFilter,
     inner: Mutex<SetInner>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -299,6 +386,9 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
+    /// [`changed`] without chasing `Arc<Framed>` pointers.
+    ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -319,7 +409,11 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+        let set = Arc::new(FrameSet {
+            serial: SERIALS.fetch_add(1, Relaxed),
+            filter: RangeFilter::new(),
+            inner: Mutex::default(),
+        });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -333,17 +427,19 @@ impl FrameSet {
     fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
         use windows::core::Interface;
         let slot = framed.slot;
+        let range = framed.range;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
         // was told before the making's check ([`Mine::frame`]).
         // (Each only ever moves outward: one that holds the range already
         // is left unwritten, as nearly every view finds it.)
-        if framed.range.0 < FRAMED_FROM.load(SeqCst) {
-            FRAMED_FROM.fetch_min(framed.range.0, SeqCst);
+        if range.0 < FRAMED_FROM.load(SeqCst) {
+            FRAMED_FROM.fetch_min(range.0, SeqCst);
         }
-        if framed.range.1 > FRAMED_TO.load(SeqCst) {
-            FRAMED_TO.fetch_max(framed.range.1, SeqCst);
+        if range.1 > FRAMED_TO.load(SeqCst) {
+            FRAMED_TO.fetch_max(range.1, SeqCst);
         }
+        self.filter.record(range.0, range.1);
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -354,6 +450,7 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -446,7 +543,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -655,13 +752,33 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> =
-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
+    let mut stack_sets: [Option<Arc<FrameSet>>; 16] = [const { None }; 16];
+    let mut stack_len = 0usize;
+    let mut spill: Vec<Arc<FrameSet>> = Vec::new();
+    {
+        let open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        for weak in open.iter() {
+            if let Some(set) = weak.upgrade() {
+                if stack_len < stack_sets.len() {
+                    stack_sets[stack_len] = Some(set);
+                    stack_len += 1;
+                } else {
+                    spill.push(set);
+                }
+            }
+        }
+    }
+    for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
+        if !set.filter.may_meet(start, end) {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+        count_n(N::LookedFramed, inner.ranges.len() as u64);
+        for &(from, to, slot) in &inner.ranges {
+            if from < end
+                && start < to
+                && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
+            {
                 moved_now();
                 count(N::Cleared);
             }
@@ -2552,4 +2669,262 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_filter_never_has_false_negatives_across_edges_and_wide_ranges() {
+        let filter = RangeFilter::new();
+        assert!(!filter.may_meet(0, u64::MAX));
+
+        // Single-block and multi-block views (up to BLOOM_MAX_BLOCKS = 8).
+        let recorded = [
+            (0x10_0000u64, 0x10_0400u64),
+            (0x20_F000, 0x22_1000), // spans 3 blocks
+            (0x50_0000, 0x57_FFFF), // spans 8 blocks (max bloom)
+        ];
+        for &(a, b) in &recorded {
+            filter.record(a, b);
+        }
+        assert!(!filter.wide.load(Relaxed));
+
+        // Exact non-overlapping boundaries below min / above max must reject.
+        assert!(!filter.may_meet(0x0F_0000, 0x10_0000));
+        assert!(!filter.may_meet(0x57_FFFF, 0x60_0000));
+        // Every recorded range and sub-range/overlap must match.
+        for &(a, b) in &recorded {
+            assert!(filter.may_meet(a, b));
+            assert!(filter.may_meet(a.saturating_sub(16), a + 1));
+            assert!(filter.may_meet(b - 1, b + 16));
+            assert!(filter.may_meet((a + b) / 2, (a + b) / 2 + 1));
+        }
+        // Very wide query (> QUERY_MAX_BLOCKS) inside [min, max) must match.
+        assert!(filter.may_meet(0x10_0000, 0x58_0000));
+
+        // Disjoint hole in the middle that hashes to unset bloom bits should reject.
+        let rejected = (0x30u64..0x4Fu64)
+            .filter(|&blk| !filter.may_meet(blk << 16, (blk + 1) << 16))
+            .count();
+        assert!(rejected > 20, "expected bloom filter to reject most disjoint interior blocks, rejected {rejected}");
+
+        // Adding a >8-block view triggers `wide` fallback while preserving zero false negatives.
+        filter.record(0x80_0000, 0x90_0000);
+        assert!(filter.wide.load(Relaxed));
+        assert!(filter.may_meet(0x85_0000, 0x85_0100));
+        assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
+    }
+
+    #[test]
+    fn range_filter_matches_linear_oracle_under_random_queries() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for _ in 0..16 {
+            let filter = RangeFilter::new();
+            let mut ranges = Vec::new();
+            for _ in 0..64 {
+                let start = (next() & 0x0FFF_FFF0) + 0x1_0000_0000;
+                let len = (next() % (256 * 1024)) + 1;
+                let end = start + len;
+                filter.record(start, end);
+                ranges.push((start, end));
+            }
+            for _ in 0..500 {
+                let q0 = (next() & 0x0FFF_FFF0) + 0x1_0000_0000;
+                let q1 = q0 + (next() % (128 * 1024)) + 1;
+                let overlaps = ranges.iter().any(|&(a, b)| a < q1 && q0 < b);
+                if overlaps {
+                    assert!(filter.may_meet(q0, q1), "false negative for {q0:#x}..{q1:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn range_filter_seqcst_protocol_never_misses_concurrent_change() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let n = 4_000usize;
+        let filter = Arc::new(RangeFilter::new());
+        let ranges = Arc::new(Mutex::new(Vec::<(u64, u64, usize)>::with_capacity(n)));
+        let seq = Arc::new(AtomicU64::new(0));
+        let owners: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
+        let started = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut must_invalidate = vec![false; n];
+
+        let (f2, r2, s2, o2, st2, b2) = (
+            filter.clone(),
+            ranges.clone(),
+            seq.clone(),
+            owners.clone(),
+            started.clone(),
+            barrier.clone(),
+        );
+        let changer = std::thread::spawn(move || {
+            b2.wait();
+            for i in 0..n {
+                // Pace against the producer so both threads race head-to-head on iteration `i`.
+                while st2.load(Acquire) <= i {
+                    std::hint::spin_loop();
+                }
+                let start = 0x1000_0000 + (i as u64) * 0x2_0000;
+                let end = start + 0x1000;
+                s2.fetch_add(1, SeqCst);
+                if f2.may_meet(start, end) {
+                    let g = r2.lock().unwrap();
+                    for &(a, b, slot) in g.iter() {
+                        if a < end && start < b {
+                            let _ = o2[slot].compare_exchange(1, 0, AcqRel, Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+
+        barrier.wait();
+        for (i, must) in must_invalidate.iter_mut().enumerate() {
+            let start = 0x1000_0000 + (i as u64) * 0x2_0000;
+            let end = start + 0x1000;
+            let stamp = seq.load(SeqCst);
+            // Release changer for iteration `i` right after taking `stamp` so
+            // change `i` (seq `i + 1`) races directly with `record` + `push`.
+            started.store(i + 1, Release);
+            *must = stamp <= i as u64;
+            filter.record(start, end);
+            owners[i].store(1, Release);
+            ranges.lock().unwrap().push((start, end, i));
+            let now = seq.load(SeqCst);
+            if now != stamp && stamp <= i as u64 && now > i as u64 {
+                let _ = owners[i].compare_exchange(1, 0, AcqRel, Relaxed);
+            }
+        }
+        changer.join().unwrap();
+
+        let checked = must_invalidate.iter().filter(|&&m| m).count();
+        let leaked = owners
+            .iter()
+            .enumerate()
+            .filter(|&(i, o)| must_invalidate[i] && o.load(Acquire) != 0)
+            .count();
+        assert_eq!(checked, n, "every iteration must race after stamp");
+        assert_eq!(leaked, 0, "{leaked} of {checked} slots missed invalidation under concurrent record/changed");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_frameset_changed_scan_vs_filter() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Simulate 8 recording threads, each with 16,384 framed views in distinct 4 MiB transient arenas.
+        let sets = 8usize;
+        let per_set = 16_384usize;
+        let boxed: Vec<Vec<Arc<(u64, u64, u32)>>> = (0..sets)
+            .map(|t| {
+                let base = 0x1_0000_0000u64 + (t as u64) * 0x1000_0000;
+                (0..per_set)
+                    .map(|i| {
+                        let a = base + (i as u64) * 256;
+                        Arc::new((a, a + 256, i as u32))
+                    })
+                    .collect()
+            })
+            .collect();
+        let filters_and_ranges: Vec<(RangeFilter, Vec<(u64, u64, u32)>)> = boxed
+            .iter()
+            .map(|v| {
+                let f = RangeFilter::new();
+                let mut r = Vec::with_capacity(v.len());
+                for item in v {
+                    f.record(item.0, item.1);
+                    r.push(**item);
+                }
+                (f, r)
+            })
+            .collect();
+
+        let iters = 2_000usize;
+        // 1. Disjoint change inside global [FRAMED_FROM, FRAMED_TO) (between arena 3 and arena 4).
+        let (q_disjoint_a, q_disjoint_b) = (0x1_3800_0000u64, 0x1_3801_0000u64);
+        let t0 = Instant::now();
+        let mut hits_old = 0usize;
+        for _ in 0..iters {
+            for v in &boxed {
+                for f in v {
+                    if f.0 < q_disjoint_b && q_disjoint_a < f.1 {
+                        hits_old += 1;
+                    }
+                }
+            }
+        }
+        let dt_old_disjoint = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut hits_new = 0usize;
+        for _ in 0..iters {
+            for (filter, ranges) in &filters_and_ranges {
+                if !filter.may_meet(q_disjoint_a, q_disjoint_b) {
+                    continue;
+                }
+                for &(a, b, _) in ranges {
+                    if a < q_disjoint_b && q_disjoint_a < b {
+                        hits_new += 1;
+                    }
+                }
+            }
+        }
+        let dt_new_disjoint = t1.elapsed();
+        assert_eq!(black_box(hits_old), black_box(hits_new));
+
+        // 2. Overlapping change hitting 1 of 8 arenas.
+        let (q_hit_a, q_hit_b) = (0x1_2000_4000u64, 0x1_2000_5000u64);
+        let t2 = Instant::now();
+        let mut hits_old2 = 0usize;
+        for _ in 0..iters {
+            for v in &boxed {
+                for f in v {
+                    if f.0 < q_hit_b && q_hit_a < f.1 {
+                        hits_old2 += 1;
+                    }
+                }
+            }
+        }
+        let dt_old_hit = t2.elapsed();
+
+        let t3 = Instant::now();
+        let mut hits_new2 = 0usize;
+        for _ in 0..iters {
+            for (filter, ranges) in &filters_and_ranges {
+                if !filter.may_meet(q_hit_a, q_hit_b) {
+                    continue;
+                }
+                for &(a, b, _) in ranges {
+                    if a < q_hit_b && q_hit_a < b {
+                        hits_new2 += 1;
+                    }
+                }
+            }
+        }
+        let dt_new_hit = t3.elapsed();
+        assert_eq!(black_box(hits_old2), black_box(hits_new2));
+
+        eprintln!(
+            "stage::changed (8 sets x 16k): disjoint {:.1} us -> {:.3} us ({:.0}x) | 1-set hit {:.1} us -> {:.1} us ({:.1}x)",
+            dt_old_disjoint.as_secs_f64() * 1e6 / iters as f64,
+            dt_new_disjoint.as_secs_f64() * 1e6 / iters as f64,
+            dt_old_disjoint.as_secs_f64() / dt_new_disjoint.as_secs_f64(),
+            dt_old_hit.as_secs_f64() * 1e6 / iters as f64,
+            dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
+            dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
+        );
+    }
 }

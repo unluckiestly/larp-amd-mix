@@ -15,8 +15,9 @@
 //! host's own waves (after the lane pairs, [`super::pairs`], when they were made):
 //! - Varying are the lane's own system values ([`SOURCES`]), every wave or quad operation but
 //!   those whose result is the whole wave's ([`WAVE_WIDE`]), a read through a pointer (group
-//!   memory: other lanes store there; only the module's constant tables are read as their
-//!   index is), atomics, the results of calls with an effect (a ray query's handle, so its
+//!   memory: other lanes store there; a lane's own variable: each lane stores its own value;
+//!   only the module's constant tables, globals nothing stores to, are read as their index
+//!   is), atomics, the results of calls with an effect (a ray query's handle, so its
 //!   state too), and reads other than the resource reads of [`READS`] (an implicit-derivative
 //!   sample, a ray query's state).
 //! - Everything else is uniform where all its operands are.
@@ -120,17 +121,42 @@ const FIRST_LANE: &[&str] = &[
 ];
 
 impl Module {
-    /// Whether pointer `p` points into one of the module's constant tables (a global with an
-    /// initialiser, or an element of one): memory no lane changes.
-    fn constant_place(&self, p: V) -> bool {
+    /// The global pointer `p` points into (the global, or an element or cast of a pointer
+    /// into it); `None` where that cannot be told (a select or join of pointers).
+    fn base_global(&self, p: V) -> Option<u32> {
         match p {
-            V::Global(g) => self.globals[g as usize].init.is_some(),
+            V::Global(g) => Some(g),
             V::Inst(i) => match &self.insts[i as usize].op {
-                Op::Gep(_, base, _) => self.constant_place(*base),
-                _ => false,
+                Op::Gep(_, base, _) | Op::Cast(_, base) => self.base_global(*base),
+                _ => None,
             },
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// Per global: whether the module may change it (a store or an atomic through a pointer
+    /// into it). Every global where a store's pointer cannot be followed to its global.
+    fn written_globals(&self) -> Vec<bool> {
+        let mut written = vec![false; self.globals.len()];
+        for inst in &self.insts {
+            let (Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _)) = &inst.op else {
+                continue;
+            };
+            match self.base_global(*p) {
+                Some(g) => written[g as usize] = true,
+                None => return vec![true; self.globals.len()],
+            }
+        }
+        written
+    }
+
+    /// Whether pointer `p` points into one of the module's constant tables (a global with an
+    /// initialiser that nothing stores to, or an element of one): memory no lane changes. A
+    /// global with an initialiser that the program stores to (a lane's own variable, HLSL's
+    /// `static`, as `LARP_LOOP_EXIT`'s flag) is not one: `written` ([`Self::written_globals`]).
+    fn constant_place(&self, p: V, written: &[bool]) -> bool {
+        self.base_global(p)
+            .is_some_and(|g| self.globals[g as usize].init.is_some() && !written[g as usize])
     }
 
     /// Whether call `i` of function `f` (a body instruction) may give the lanes that run it
@@ -162,6 +188,7 @@ impl Module {
             return everything;
         }
         let (rpo, preds, idom) = self.analyze();
+        let written = self.written_globals();
         let mut order = vec![usize::MAX; n];
         for (k, &b) in rpo.iter().enumerate() {
             order[b] = k;
@@ -276,7 +303,7 @@ impl Module {
                     }
                     let operand = |v: V| varies(&var, &left, b, v);
                     let v = match &self.insts[i as usize].op {
-                        Op::Load(p) => !self.constant_place(*p) || operand(*p),
+                        Op::Load(p) => !self.constant_place(*p, &written) || operand(*p),
                         Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
                         Op::Call(f, args) => self.call_varies(i, *f, args, operand),
                         op => {
@@ -448,6 +475,10 @@ mod tests {
         load: V,
         tid: V,
         sink: V,
+        /// A read that is not one of [`super::READS`] (an implicit-derivative sample's kind).
+        other_read: V,
+        /// A call with an effect that gives a value (a ray query's handle's kind).
+        effectful: V,
     }
 
     fn parts(m: &mut Module) -> Parts {
@@ -470,7 +501,23 @@ mod tests {
         let sink_ty = m.func_ty(void, vec![i32t, f32t, f32t]);
         m.ptr(sink_ty);
         let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
-        Parts { load, tid, sink }
+        let other_read = m.function("dx.op.sample.f32", load_ty, Some(Attr::ReadOnly), false);
+        let effectful_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(effectful_ty);
+        let effectful = m.function("dx.op.allocateRayQuery", effectful_ty, Some(Attr::NoUnwind), false);
+        Parts {
+            load,
+            tid,
+            sink,
+            other_read,
+            effectful,
+        }
+    }
+
+    /// Whether instruction `v` may differ between lanes ([`Module::varying`]).
+    fn varies(m: &Module, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        m.varying()[i as usize]
     }
 
     /// The function call `v` (an instruction) makes, by name.
@@ -636,6 +683,158 @@ mod tests {
             "each lane may read another lane's store"
         );
         assert_eq!(args(&m, s)[1], x);
+    }
+
+    #[test]
+    fn calls_with_an_effect_and_reads_not_listed_are_per_lane_whatever_their_operands() {
+        let mut m = Module::default();
+        let p = parts(&mut m);
+        let b = m.new_block();
+        let (k68, k0, k1, k5, k178) = (m.i32(68), m.i32(0), m.i32(1), m.i32(5), m.i32(178));
+        // (every operand a constant: only the call's kind can make it vary)
+        let query = m.call(b, p.effectful, vec![k178, k0]);
+        let sampled = m.call(b, p.other_read, vec![k68, k1, k5]);
+        let sampled = m.extract(b, sampled, 0);
+        let listed = m.call(b, p.load, vec![k68, k1, k5]);
+        let listed = m.extract(b, listed, 0);
+        // a listed read at a place an effectful call gave varies with it
+        let at_query = m.call(b, p.load, vec![k68, k1, query]);
+        let at_query = m.extract(b, at_query, 0);
+        m.call(b, p.sink, vec![k0, sampled, at_query]);
+        m.call(b, p.sink, vec![k0, listed, listed]);
+        m.terminate(b, Term::Ret);
+        assert!(varies(&m, query), "a ray query's handle, so its state");
+        assert!(varies(&m, sampled), "a read that is not listed");
+        assert!(varies(&m, at_query));
+        assert!(!varies(&m, listed));
+        assert_eq!(m.first_lane_loads(), 1, "only the listed read at a constant place");
+    }
+
+    #[test]
+    fn a_global_the_program_stores_to_is_per_lane_and_a_constant_table_is_not() {
+        let mut m = Module::default();
+        let p = parts(&mut m);
+        let b = m.new_block();
+        let (k68, k95, k0, k1) = (m.i32(68), m.i32(95), m.i32(0), m.i32(1));
+        // `LARP_LOOP_EXIT`'s flag's kind: an initialised global each lane stores its own value to
+        let own = m.constant_global("loop_stuck", k0);
+        let table = m.constant_global("code", k1);
+        let lane = m.call(b, p.tid, vec![k95, k0]);
+        let stopped = m.cmp(b, pred::EQ, lane, k1);
+        let set = m.select(b, stopped, k1, k0);
+        m.store(b, own, set);
+        let flag = m.load(b, own);
+        let entry = m.load(b, table);
+        let at_flag = m.call(b, p.load, vec![k68, k1, flag]);
+        let at_flag = m.extract(b, at_flag, 0);
+        let at_entry = m.call(b, p.load, vec![k68, k1, entry]);
+        let at_entry = m.extract(b, at_entry, 0);
+        let s = m.call(b, p.sink, vec![k0, at_flag, at_entry]);
+        m.terminate(b, Term::Ret);
+        assert!(varies(&m, flag), "a lane's own variable");
+        assert!(!varies(&m, entry), "a table nothing stores to");
+        assert_eq!(m.first_lane_loads(), 1);
+        let a = args(&m, s);
+        assert_eq!(a[1], at_flag, "a read at the flag stays per lane");
+        assert_eq!(callee(&m, a[2]), Some("dx.op.waveReadLaneFirst.f32"));
+    }
+
+    #[test]
+    fn a_join_of_one_value_stays_uniform_and_what_a_per_lane_join_feeds_is_per_lane() {
+        let mut m = Module::default();
+        let p = parts(&mut m);
+        let i32t = m.int(32);
+        let (b0, t, j) = (m.new_block(), m.new_block(), m.new_block());
+        let (k68, k95, k0, k1, k7) = (m.i32(68), m.i32(95), m.i32(0), m.i32(1), m.i32(7));
+        let lane = m.call(b0, p.tid, vec![k95, k0]);
+        let c = m.cmp(b0, pred::EQ, lane, k0);
+        m.terminate(b0, Term::CondBr(c, t, j));
+        m.terminate(t, Term::Br(j));
+        let same = m.phi(j, i32t);
+        m.set_phi(same, vec![(k7, t), (k7, b0)]);
+        let apart = m.phi(j, i32t);
+        m.set_phi(apart, vec![(k7, t), (k1, b0)]);
+        let at_same = m.call(j, p.load, vec![k68, k1, same]);
+        let at_same = m.extract(j, at_same, 0);
+        let at_apart = m.call(j, p.load, vec![k68, k1, apart]);
+        let at_apart = m.extract(j, at_apart, 0);
+        m.call(j, p.sink, vec![k0, at_same, at_apart]);
+        m.terminate(j, Term::Ret);
+        assert!(!varies(&m, same), "every way in gives the same value");
+        assert!(varies(&m, apart));
+        assert!(varies(&m, at_apart), "a read at a per-lane join's value");
+        assert_eq!(m.first_lane_loads(), 1);
+    }
+
+    /// A counted loop `h -> body -> latch -> h` (exit test in `latch`, uniform) with a per-lane
+    /// `if` in `body` whose two sides meet again in `latch`: no lane leaves or skips anything.
+    #[test]
+    fn a_per_lane_branch_that_meets_again_inside_the_loop_does_not_part_its_lanes() {
+        let mut m = Module::default();
+        let p = parts(&mut m);
+        let i32t = m.int(32);
+        let (pre, h, side, latch, exit) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (k68, k95, k0, k1, k3) = (m.i32(68), m.i32(95), m.i32(0), m.i32(1), m.i32(3));
+        let lane = m.call(pre, p.tid, vec![k95, k0]);
+        m.terminate(pre, Term::Br(h));
+        let count = m.phi(h, i32t);
+        let mine = m.cmp(h, pred::EQ, lane, count);
+        m.terminate(h, Term::CondBr(mine, side, latch));
+        m.terminate(side, Term::Br(latch));
+        let next = m.bin(latch, super::super::Bin::Add, count, k1);
+        let done = m.cmp(latch, pred::IUGE, next, k3);
+        m.terminate(latch, Term::CondBr(done, exit, h));
+        m.set_phi(count, vec![(k0, pre), (next, latch)]);
+        let r = m.call(exit, p.load, vec![k68, k1, next]);
+        let after = m.extract(exit, r, 0);
+        m.call(exit, p.sink, vec![k0, after, after]);
+        m.terminate(exit, Term::Ret);
+        assert!(!varies(&m, count));
+        assert!(!varies(&m, next), "every lane leaves in the same iteration");
+        assert_eq!(m.first_lane_loads(), 1);
+    }
+
+    /// The loop of [`loop_read`] with a `continue` or `break`: the count the lanes leave with
+    /// is their own after the loop (one skipped an iteration's exit test, or left early), and
+    /// so is everything made from it, inside the loop it is not.
+    #[test]
+    fn a_count_lanes_leave_a_loop_with_apart_is_per_lane_after_it() {
+        for shape in [Shape::Continue, Shape::Break] {
+            let mut m = Module::default();
+            let p = parts(&mut m);
+            let i32t = m.int(32);
+            let (pre, h, side, latch, exit) =
+                (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let (k68, k95, k0, k1, k3) = (m.i32(68), m.i32(95), m.i32(0), m.i32(1), m.i32(3));
+            let lane = m.call(pre, p.tid, vec![k95, k0]);
+            m.terminate(pre, Term::Br(h));
+            let count = m.phi(h, i32t);
+            let mine = m.cmp(h, pred::EQ, lane, count);
+            m.terminate(
+                h,
+                match shape {
+                    Shape::Continue => Term::CondBr(mine, latch, side),
+                    _ => Term::CondBr(mine, exit, side),
+                },
+            );
+            let done = m.cmp(side, pred::IUGE, count, k3);
+            m.terminate(side, Term::CondBr(done, exit, latch));
+            let next = m.bin(latch, super::super::Bin::Add, count, k1);
+            m.terminate(latch, Term::Br(h));
+            m.set_phi(count, vec![(k0, pre), (next, latch)]);
+            let twice = m.bin(exit, super::super::Bin::Add, count, count);
+            let r = m.call(exit, p.load, vec![k68, k1, twice]);
+            let after = m.extract(exit, r, 0);
+            let inside = m.bin(h, super::super::Bin::Add, count, k1);
+            m.call(exit, p.sink, vec![k0, after, after]);
+            m.terminate(exit, Term::Ret);
+            assert!(!varies(&m, count), "inside the loop the lanes still in it run together");
+            assert!(!varies(&m, inside));
+            assert!(varies(&m, twice), "made after the loop from its count");
+            assert!(varies(&m, after));
+            assert_eq!(m.first_lane_loads(), 0);
+        }
     }
 
     #[test]

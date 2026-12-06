@@ -243,18 +243,7 @@ struct Feed {
 /// not held: a frame queues some thousands.
 const QUEUE_ROOM: usize = 2048;
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -340,7 +329,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 /// Bytes a queued copy is still owed: `len` of title memory at `src`, into
-/// its upload memory at `dst`.
+/// its upload memory at `dst`. Good while the copy stays in [`Feed::queued`]:
+/// used under the feed's lock, or handed to a [`Taking`] under it.
 #[must_use]
 struct Owed {
     src: usize,
@@ -355,18 +345,52 @@ impl Owed {
 }
 
 /// Counts the threads that take bytes with the feed's lock let go. Begun
-/// under the lock, waited for under it: none begins during a wait.
+/// under the lock, waited for under it ([`Feed::drain`]): none begins during
+/// a wait.
 struct Unfinished(std::sync::atomic::AtomicUsize);
 
-static UNFINISHED: Unfinished = Unfinished(std::sync::atomic::AtomicUsize::new(0));
+static UNFINISHED: Unfinished = Unfinished::new();
 
-/// One thread's bytes being taken; done when it goes.
-struct Taking<'a>(&'a Unfinished);
+/// One thread's bytes being taken with the feed's lock let go. It holds the
+/// only pointer to their upload memory, and is counted until it goes, however
+/// it goes (taken, passed over, unwound): while the pointer can be used,
+/// [`Feed::drain`] waits, the copy stays queued, and its upload memory is
+/// neither cut again nor given back (`Staging`: a piece waits in it) nor, a
+/// buffer of its own, retired.
+#[must_use]
+struct Taking<'a> {
+    owed: Owed,
+    counted: &'a Unfinished,
+}
+
+impl Taking<'_> {
+    fn take(self) {
+        self.take_by(take);
+    }
+
+    /// `by` is given the source, the upload memory and the length. `self` is
+    /// borrowed for it and goes after it, also where it unwinds.
+    fn take_by(self, by: impl FnOnce(usize, *mut u8, usize)) {
+        by(self.owed.src, self.owed.dst, self.owed.len);
+    }
+}
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.counted.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl Unfinished {
-    fn begin(&self) -> Taking<'_> {
+    const fn new() -> Unfinished {
+        Unfinished(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// `owed` is taken with the lock let go. `_locked`: what the lock
+    /// protects, so that this is asked under it.
+    fn begin(&self, _locked: &mut Feed, owed: Owed) -> Taking<'_> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Taking(self)
+        Taking { owed, counted: self }
     }
 
     /// Returns once every taking begun has ended, its bytes visible here.
@@ -384,13 +408,36 @@ impl Unfinished {
     }
 }
 
-impl Drop for Taking<'_> {
-    fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
 impl Feed {
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+
+    /// The queued copies, in order, taken by submission `number`; `next` is
+    /// the queue from here on. The only way out of the queue, and the only
+    /// place a piece stops waiting in its arena: first every [`Taking`] of
+    /// `unfinished` has ended, and with the lock held none begins.
+    fn drain(&mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64) -> Vec<Queued> {
+        unfinished.wait();
+        QUEUED.store(0, Ordering::Release);
+        let queued = std::mem::replace(&mut self.queued, next);
+        for q in &queued {
+            self.staging.taken(q.arena, number);
+        }
+        queued
+    }
+
     /// Upload memory for title bytes `[from, to)` of the heap, and their
     /// copy queued; the bytes are owed (`None`: taken already, with the
     /// check), to be taken before the lock is let go or under
@@ -638,13 +685,13 @@ pub fn written(address: usize, len: usize, event: Event) {
         {
             owed.take();
         }
-        let taking = owed.map(|owed| (UNFINISHED.begin(), owed));
+        let taking = owed.map(|owed| UNFINISHED.begin(&mut feed, owed));
         drop(feed);
         if let Some(held) = held {
             count(HELD_US, held.elapsed().as_micros() as u64);
         }
-        if let Some((_taking, owed)) = taking {
-            owed.take();
+        if let Some(taking) = taking {
+            taking.take();
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1701,51 +1748,8 @@ fn lie_line(frames: f64) {
 }
 
 #[cfg(test)]
-mod unfinished_tests {
-    use super::Unfinished;
-
-    /// Places are taken under a lock and filled with it let go: who takes
-    /// the places after a wait finds every one filled.
-    #[test]
-    fn a_drain_finds_every_place_filled() {
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        const THREADS: usize = 6;
-        const EACH: usize = 20_000;
-        let unfinished = Unfinished(AtomicUsize::new(0));
-        let cells: Vec<AtomicUsize> = (0..THREADS * EACH).map(|_| AtomicUsize::new(0)).collect();
-        let places = Mutex::new((0usize, Vec::<usize>::new()));
-        let seen = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..THREADS {
-                s.spawn(|| {
-                    for _ in 0..EACH {
-                        let mut held = places.lock().unwrap();
-                        let i = held.0;
-                        held.0 += 1;
-                        held.1.push(i);
-                        let taking = unfinished.begin();
-                        drop(held);
-                        cells[i].store(i + 1, Ordering::Relaxed);
-                        drop(taking);
-                    }
-                });
-            }
-            s.spawn(|| {
-                while seen.load(Ordering::Relaxed) < THREADS * EACH {
-                    let mut held = places.lock().unwrap();
-                    unfinished.wait();
-                    let taken = std::mem::take(&mut held.1);
-                    drop(held);
-                    for &i in &taken {
-                        assert_eq!(cells[i].load(Ordering::Relaxed), i + 1);
-                    }
-                    seen.fetch_add(taken.len(), Ordering::Relaxed);
-                }
-            });
-        });
-    }
-}
+#[path = "heapfeed/taking_tests.rs"]
+mod taking_tests;
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
@@ -1763,12 +1767,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let next = Vec::with_capacity(QUEUE_ROOM);
         let mut feed = feed();
-        UNFINISHED.wait();
-        QUEUED.store(0, Ordering::Release);
-        let queued = std::mem::replace(&mut feed.queued, next);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
+        let queued = feed.drain(&UNFINISHED, next, number);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1789,12 +1788,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let next = Vec::with_capacity(QUEUE_ROOM);
         let mut feed = feed();
-        UNFINISHED.wait();
-        QUEUED.store(0, Ordering::Release);
-        let queued = std::mem::replace(&mut feed.queued, next);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
+        let queued = feed.drain(&UNFINISHED, next, number);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };

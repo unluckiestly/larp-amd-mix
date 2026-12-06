@@ -250,6 +250,95 @@ pub(crate) struct Made {
     len: u64,
 }
 
+/// Upload memory with no host behind it, for the tests of the arenas' users.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    use windows::core::{GUID, HRESULT, Interface};
+
+    use super::{ARENA, Made};
+
+    /// The bytes of one upload buffer, and how many references to the buffer
+    /// are left. The test holds the bytes, so a write after the buffer is
+    /// gone is seen and not a fault.
+    pub(crate) struct Upload {
+        pub(crate) bytes: Vec<AtomicU8>,
+        pub(crate) references: AtomicUsize,
+    }
+
+    /// What the buffer's COM pointer is of: an `IUnknown` and no more, which
+    /// is all that cloning, comparing and dropping it calls.
+    #[repr(C)]
+    struct Object {
+        methods: &'static Methods,
+        count: AtomicU32,
+        of: Arc<Upload>,
+    }
+
+    #[repr(C)]
+    struct Methods {
+        query: unsafe extern "system" fn(*mut Object, *const GUID, *mut *mut c_void) -> HRESULT,
+        add: unsafe extern "system" fn(*mut Object) -> u32,
+        release: unsafe extern "system" fn(*mut Object) -> u32,
+    }
+
+    static METHODS: Methods = Methods { query, add, release };
+
+    unsafe extern "system" fn query(this: *mut Object, _: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // SAFETY: a live object, and the caller's place for the pointer.
+        unsafe {
+            add(this);
+            out.write(this.cast());
+        }
+        HRESULT(0)
+    }
+
+    unsafe extern "system" fn add(this: *mut Object) -> u32 {
+        // SAFETY: a live object.
+        let object = unsafe { &*this };
+        object.of.references.fetch_add(1, Ordering::SeqCst);
+        object.count.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut Object) -> u32 {
+        // SAFETY: a live object, until the last reference is given back.
+        let left = {
+            let object = unsafe { &*this };
+            object.of.references.fetch_sub(1, Ordering::SeqCst);
+            object.count.fetch_sub(1, Ordering::SeqCst) - 1
+        };
+        if left == 0 {
+            // SAFETY: that was the last; it was made as a box.
+            drop(unsafe { Box::from_raw(this) });
+        }
+        left
+    }
+
+    fn made(own: bool, len: u64) -> (Made, Arc<Upload>) {
+        let upload =
+            Arc::new(Upload { bytes: (0..len).map(|_| AtomicU8::new(0)).collect(), references: AtomicUsize::new(1) });
+        let object = Box::new(Object { methods: &METHODS, count: AtomicU32::new(1), of: upload.clone() });
+        // SAFETY: an object that begins with its `IUnknown` methods, with the
+        // one reference handed over here.
+        let buffer = unsafe { ID3D12Resource::from_raw(Box::into_raw(object).cast()) };
+        (Made { buffer, data: upload.bytes.as_ptr().cast_mut().cast(), own, len }, upload)
+    }
+
+    /// An arena, as [`super::Want::make`] makes one.
+    pub(crate) fn arena() -> (Made, Arc<Upload>) {
+        made(false, ARENA)
+    }
+
+    /// A buffer of its own for a piece of `len` bytes.
+    pub(crate) fn own(len: u64) -> (Made, Arc<Upload>) {
+        made(true, len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5944,6 +5944,65 @@ pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
 }
 
+/// `LARP_PRESENT_WAIT`: cross-frame overlap guard against descriptor-slot flicker (#433):
+/// - `1` (default): wait in `Host::present` until the presented frame's flights have landed
+///   (eliminates black texture/window flicker and lighting flicker).
+/// - `3`: defer the wait until the next frame's first `Host::submit` (after `card_before`,
+///   before `sends_signal`) so uploads still overlap the previous frame on the GPU.
+/// - `0`: off (unlimited cross-frame overlap under `late()`).
+fn present_wait_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_PRESENT_WAIT").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") | Some("false") => 0,
+            Some("3") => 3,
+            Some("1") | Some("on") | Some("true") | None | Some("") => 1,
+            Some(other) => {
+                tracing::warn!("present wait: LARP_PRESENT_WAIT={other} unknown; using 1");
+                1
+            }
+        };
+        tracing::info!("present wait: LARP_PRESENT_WAIT={mode} (0=off, 1=wait at present, 3=wait before next frame lists)");
+        mode
+    })
+}
+
+/// Submission watermark recorded at `Present` for `LARP_PRESENT_WAIT=3`.
+static PRESENT_WAIT_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Applies `LARP_PRESENT_WAIT` right after a frame is presented (`flown == 0`
+/// takes the highest flight currently queued in `LINE`, used by the FG path).
+fn after_present_wait(flown: u64) {
+    if !late() {
+        return;
+    }
+    let mode = present_wait_mode();
+    if mode == 0 {
+        return;
+    }
+    let target = if flown != 0 {
+        flown
+    } else {
+        line()
+            .line
+            .iter()
+            .filter_map(|item| match item {
+                Late::Run(f) => Some(f.number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    if target == 0 {
+        return;
+    }
+    if mode == 1 {
+        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= target);
+    } else if mode == 3 {
+        PRESENT_WAIT_TARGET.fetch_max(target, Ordering::AcqRel);
+    }
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -10186,6 +10245,14 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        if late && present_wait_mode() == 3 {
+            let wait_for = PRESENT_WAIT_TARGET.swap(0, Ordering::AcqRel);
+            if wait_for != 0 && FINISHED.load(Ordering::Acquire) < wait_for {
+                let waiting = std::time::Instant::now();
+                relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= wait_for);
+                settled += waiting.elapsed();
+            }
+        }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -14267,6 +14334,7 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            after_present_wait(0);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -14388,6 +14456,9 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+            }
+            if flown != 0 {
+                after_present_wait(flown);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

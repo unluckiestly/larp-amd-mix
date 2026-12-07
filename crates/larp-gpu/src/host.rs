@@ -9595,6 +9595,15 @@ impl Host {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
+    /// Frame generation reads its input copies on the graphics queue, but
+    /// neither its bare list nor Streamline's present is a title submission
+    /// whose value waits would order that read. Put it behind every compute
+    /// submission already signalled on the host queue, through the usual wait.
+    pub(crate) fn order_frame_generation(&self) {
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// other queue has run what is signalled on its fence up to `value` (a
     /// value signalled already): a wait on the queue, unless it was told

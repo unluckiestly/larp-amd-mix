@@ -741,6 +741,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
+    crate::dlssfg::begin_streamline_present();
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
@@ -760,6 +761,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
     let tagged = match &inputs {
         Some(f) => {
+            // The tags name copies that a title compute list may have
+            // written; Streamline's present is not ordered by title waits.
+            if !crate::dlssfg::single_input_copy()
+                && let Some(host) = crate::host::host()
+            {
+                host.order_frame_generation();
+            }
             let constants = f.constants();
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };

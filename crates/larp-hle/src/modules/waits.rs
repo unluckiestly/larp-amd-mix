@@ -176,6 +176,60 @@ thread_local! {
 /// The threads [`pacer`] has put in the sound class.
 static PACERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The short sleep at which [`pacer`] starts measuring a thread's work.
+const PACER_START: u32 = 100;
+/// The short sleep at which [`pacer`] decides.
+const PACER_CHECK: u32 = 600;
+/// A pacer works under this share of the time, in percent.
+const PACER_BUSY_BELOW: u64 = 30;
+/// At most this many threads are put in the sound class.
+const PACER_PLACES: u32 = 3;
+
+/// What [`pacer`] does at a thread's `n`th sleep of 2 ms or less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacerStep {
+    /// Count it.
+    Count,
+    /// Count it and note the thread's processor time and the clock.
+    Start,
+    /// Count it and decide whether the thread is a pacer.
+    Check,
+    /// Decided already: nothing more.
+    Done,
+}
+
+fn pacer_step(n: u32) -> PacerStep {
+    match n {
+        PACER_START => PacerStep::Start,
+        PACER_CHECK => PacerStep::Check,
+        n if n > PACER_CHECK => PacerStep::Done,
+        _ => PacerStep::Count,
+    }
+}
+
+/// The share of `wall` a thread worked, in percent (both in the same unit).
+fn busy_percent(cpu: u64, wall: u64) -> u64 {
+    cpu.saturating_mul(100) / wall.max(1)
+}
+
+/// Takes one of the [`PACER_PLACES`] places in `places` and runs `put`; the
+/// place is given back when `put` fails, so a thread Windows refused does not
+/// use one up.
+fn take_place(places: &std::sync::atomic::AtomicU32, put: impl FnOnce() -> bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if places
+        .fetch_update(Relaxed, Relaxed, |n| (n < PACER_PLACES).then_some(n + 1))
+        .is_err()
+    {
+        return false;
+    }
+    let put = put();
+    if !put {
+        places.fetch_sub(1, Relaxed);
+    }
+    put
+}
+
 /// The title paces its sound with threads that sleep 1 and 2 ms, over and
 /// over, and signal the mixer between: clocks, not workers. Left at normal
 /// priority beside a dozen of its own at the highest, on a PC whose cores are
@@ -186,24 +240,26 @@ static PACERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// in Windows' class for sound threads (`LARP_SOUND_THREADS=0`: none).
 fn pacer() {
     let (n, cpu, at) = SHORT.get();
-    if n > 600 {
-        return;
+    let n = n.saturating_add(1);
+    match pacer_step(n) {
+        PacerStep::Done => return,
+        PacerStep::Start => {
+            SHORT.set((n, thread_cpu(), Some(std::time::Instant::now())));
+            return;
+        }
+        PacerStep::Count => {
+            SHORT.set((n, cpu, at));
+            return;
+        }
+        PacerStep::Check => SHORT.set((n, cpu, at)),
     }
-    let n = n + 1;
-    if n == 100 {
-        SHORT.set((n, thread_cpu(), Some(std::time::Instant::now())));
-        return;
-    }
-    SHORT.set((n, cpu, at));
-    if n != 600 || !super::audio::sound_threads() {
+    if !super::audio::sound_threads() {
         return;
     }
     let Some(at) = at else { return };
     let wall = (at.elapsed().as_nanos() / 100) as u64;
-    let busy = thread_cpu().saturating_sub(cpu) * 100 / wall.max(1);
-    let class = busy < 30
-        && PACERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
-        && super::audio::sound_class();
+    let busy = busy_percent(thread_cpu().saturating_sub(cpu), wall);
+    let class = busy < PACER_BUSY_BELOW && take_place(&PACERS, super::audio::sound_class);
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tracing::info!(
@@ -255,6 +311,48 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pacer_counts_starts_at_100_decides_at_600_then_stops() {
+        use super::{PacerStep, pacer_step};
+        assert_eq!(pacer_step(1), PacerStep::Count);
+        assert_eq!(pacer_step(99), PacerStep::Count);
+        assert_eq!(pacer_step(100), PacerStep::Start);
+        assert_eq!(pacer_step(101), PacerStep::Count);
+        assert_eq!(pacer_step(599), PacerStep::Count);
+        assert_eq!(pacer_step(600), PacerStep::Check);
+        assert_eq!(pacer_step(601), PacerStep::Done);
+        assert_eq!(pacer_step(u32::MAX), PacerStep::Done);
+    }
+
+    #[test]
+    fn pacer_busy_share_is_in_percent_and_never_divides_by_zero() {
+        use super::{PACER_BUSY_BELOW, busy_percent};
+        assert_eq!(busy_percent(29, 100), 29);
+        assert!(busy_percent(29, 100) < PACER_BUSY_BELOW);
+        assert!(busy_percent(30, 100) >= PACER_BUSY_BELOW);
+        assert_eq!(busy_percent(5, 0), 500);
+        // saturates rather than overflowing
+        assert_eq!(busy_percent(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn pacer_places_stop_at_three_and_a_refused_thread_gives_its_place_back() {
+        use super::{PACER_PLACES, take_place};
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let places = AtomicU32::new(0);
+        // Windows refuses the first two: no place is used up.
+        assert!(!take_place(&places, || false));
+        assert!(!take_place(&places, || false));
+        assert_eq!(places.load(Relaxed), 0);
+        for _ in 0..PACER_PLACES {
+            assert!(take_place(&places, || true));
+        }
+        assert_eq!(places.load(Relaxed), PACER_PLACES);
+        // Full: `put` is not even run.
+        assert!(!take_place(&places, || panic!("full")));
+        assert_eq!(places.load(Relaxed), PACER_PLACES);
+    }
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{

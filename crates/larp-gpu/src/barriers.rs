@@ -1705,4 +1705,240 @@ mod tests {
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
     }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with enhanced barriers and D3D12 Debug Layer"]
+    fn copy_into_block_barriers_validate_with_d3d12_debug_layer() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::{Interface, PCSTR};
+
+        // SAFETY: self-contained D3D12 device/resource/list validation with Debug Layer enabled.
+        unsafe {
+            let device: ID3D12Device10 = if let Ok(sdk_dir) = std::env::var("LARP_D3D12_SDK_DIR") {
+                let mut cfg: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut cfg)
+                    .expect("ID3D12SDKConfiguration1");
+                let c_dir = std::ffi::CString::new(sdk_dir).expect("valid SDK dir");
+                let factory: ID3D12DeviceFactory = cfg
+                    .unwrap()
+                    .CreateDeviceFactory(620, PCSTR(c_dir.as_ptr().cast()))
+                    .expect("Agility SDK 1.620 device factory");
+                let debug: ID3D12Debug = factory
+                    .GetConfigurationInterface(&CLSID_D3D12Debug)
+                    .expect("D3D12Debug from Agility SDK");
+                debug.EnableDebugLayer();
+                let mut dev: Option<ID3D12Device10> = None;
+                factory
+                    .CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev)
+                    .expect("ID3D12Device10 via Agility SDK");
+                dev.unwrap()
+            } else {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug).expect("D3D12Debug (Graphics Tools)");
+                debug.unwrap().EnableDebugLayer();
+                let mut dev: Option<ID3D12Device10> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).expect("ID3D12Device10");
+                dev.unwrap()
+            };
+
+            let info_queue: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+            info_queue.ClearStoredMessages();
+
+            let mut opts12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut opts12).cast(),
+                    size_of_val(&opts12) as u32,
+                )
+                .expect("CheckFeatureSupport OPTIONS12");
+            assert!(
+                opts12.EnhancedBarriersSupported.as_bool(),
+                "adapter must support D3D12 Enhanced Barriers"
+            );
+
+            let cmd_queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("command queue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("command allocator");
+            let list: ID3D12GraphicsCommandList7 = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("command list");
+            let base_list: ID3D12GraphicsCommandList = list.cast().unwrap();
+
+            // Multi-subresource 2D texture array: 4 mips x 3 slices = 12 subresources.
+            let tex_desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 3,
+                MipLevels: 4,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    None,
+                    None,
+                    None,
+                    &mut texture,
+                )
+                .expect("multi-subresource texture");
+            let texture = texture.unwrap();
+
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC1 {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 65536,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut readback,
+                )
+                .expect("readback buffer");
+            let readback = readback.unwrap();
+
+            let shape = [4u32, 3, 1];
+            let mip2_slice0 = 2u32; // mip 2 (16x16), slice 0
+            let mip1_slice2 = 1 + 2 * 4; // mip 1 (32x32), slice 2 => subresource 9
+
+            // Put subresources into RENDER_TARGET, UNORDERED_ACCESS, and COPY_SOURCE respectively.
+            let setup = [
+                Texture {
+                    sync: [SYNC_ALL, SYNC_ALL],
+                    access: [ACCESS_COMMON, ACCESS_COMMON],
+                    layout: [LAYOUT_COMMON, LAYOUT_RENDER_TARGET],
+                    resource: texture.as_raw(),
+                    sub: [mip2_slice0, 0, 0, 0, 0, 0],
+                    flags: 0,
+                },
+                Texture {
+                    sync: [SYNC_ALL, SYNC_ALL],
+                    access: [ACCESS_COMMON, ACCESS_COMMON],
+                    layout: [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+                    resource: texture.as_raw(),
+                    sub: [1, 2, 1, 2, 0, 1],
+                    flags: 0,
+                },
+                Texture {
+                    sync: [SYNC_ALL, SYNC_COPY],
+                    access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+                    layout: [LAYOUT_COMMON, LAYOUT_COPY_SOURCE],
+                    resource: texture.as_raw(),
+                    sub: [0, 0, 0, 0, 0, 0],
+                    flags: 0,
+                },
+            ];
+            record_textures(&base_list, &setup);
+
+            let entries = [
+                ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+                ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+            ];
+
+            for (sub, w, h) in [(mip2_slice0, 16u32, 16u32), (mip1_slice2, 32, 32), (0, 64, 64)] {
+                let layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, sub).unwrap();
+                let bracket = (!holds(layout, ACCESS_COPY_SOURCE))
+                    .then(|| around(&texture, [sub, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE));
+                if let Some([to_b, _]) = bracket {
+                    record_textures(&base_list, &[to_b]);
+                } else {
+                    record(&list, &[Wait::CopyBefore.global()], &[]);
+                }
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: w,
+                        Height: h,
+                        Depth: 1,
+                        RowPitch: (w * 4).div_ceil(256) * 256,
+                    },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                base_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                if let Some([_, from_b]) = bracket {
+                    record_textures(&base_list, &[from_b]);
+                }
+            }
+
+            let dump_messages = |queue: &ID3D12InfoQueue| {
+                let msg_count = queue.GetNumStoredMessages();
+                let mut msgs = Vec::new();
+                for i in 0..msg_count {
+                    let mut len = 0usize;
+                    let _ = queue.GetMessage(i, None, &mut len);
+                    let mut buf = vec![0u8; len];
+                    let ptr: *mut D3D12_MESSAGE = buf.as_mut_ptr().cast();
+                    if queue.GetMessage(i, Some(ptr), &mut len).is_ok() {
+                        let m = &*ptr;
+                        let text = std::ffi::CStr::from_ptr(m.pDescription.cast()).to_string_lossy();
+                        msgs.push(format!("[{:?}] {}", m.Severity, text));
+                    }
+                }
+                (msg_count, msgs)
+            };
+
+            let close_res = list.Close();
+            if let Err(ref e) = close_res {
+                let (n, msgs) = dump_messages(&info_queue);
+                panic!("close list failed ({e}); {n} D3D12 Debug Layer messages:\n{}", msgs.join("\n"));
+            }
+            cmd_queue.ExecuteCommandLists(&[Some(base_list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            cmd_queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+
+            let (msg_count, msgs) = dump_messages(&info_queue);
+            eprintln!("D3D12 Debug Layer messages: {msg_count}");
+            for m in &msgs {
+                eprintln!("  {m}");
+            }
+            assert!(
+                msg_count == 0 && device.GetDeviceRemovedReason().is_ok(),
+                "D3D12 Debug Layer reported {msg_count} messages: {msgs:?}"
+            );
+        }
+    }
 }

@@ -656,14 +656,6 @@ impl Module {
         }
     }
 
-    fn float_k(&self, v: V) -> Option<f32> {
-        let V::Const(c) = v else { return None };
-        match self.consts[c as usize].1 {
-            Const::Float(bits) => Some(f32::from_bits(bits)),
-            _ => None,
-        }
-    }
-
     /// Whether `v` is a strictly positive, normal, finite `f32` constant
     /// (`f32::MIN_POSITIVE <= k <= f32::MAX`): never `±0.0` (even under FTZ),
     /// never negative, never `±Inf`, and never `NaN`.

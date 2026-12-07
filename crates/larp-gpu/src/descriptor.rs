@@ -218,6 +218,21 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Flushes title-slot mirrors deferred on all shader-visible host heaps while
+/// the previous presented frame was still executing on the GPU
+/// (`LARP_PRESENT_WAIT=3`).
+pub(crate) fn flush_deferred_mirrors() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: `SHADER_HEAPS` read lock prevents any heap in the list from
+        // being dropped while we flush its deferred title slots.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.flush_deferred();
+        }
+    }
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`

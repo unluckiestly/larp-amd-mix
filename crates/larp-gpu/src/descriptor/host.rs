@@ -22,6 +22,16 @@ use stripes::Stripes;
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
+/// A title-slot mirror deferred while the previous presented frame is still
+/// executing on the GPU (`LARP_PRESENT_WAIT=3`).
+#[derive(Clone, Copy)]
+struct DeferredMirror {
+    handle: u64,
+    by: By,
+    draw: bool,
+    again: bool,
+}
+
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
 /// SRV, `3` = null typed buffer UAV of unsigned channels, `4` = default null
@@ -132,6 +142,10 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// Title slots whose host descriptor writes were deferred while the
+    /// previous presented frame was still in flight on the GPU
+    /// (`LARP_PRESENT_WAIT=3`). Leaf lock: never holds another lock inside.
+    deferred: Mutex<crate::host::FastMap<u32, DeferredMirror>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -570,6 +584,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
+            deferred: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1362,10 +1377,22 @@ impl HostHeap {
                 unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
             }
         }
+        self.note_buffer_cpu(index, stride.is_some());
+    }
+
+    /// CPU-only half of [`HostHeap::note_buffer`]: updates buffer-slot tracking
+    /// (`is_buffer`, `buffers`, `changed`) without touching the GPU-visible
+    /// `strides` write-combined buffer. Safe to run while a presented frame is
+    /// still executing on the GPU.
+    fn note_buffer_cpu(&self, index: u32, is_buf: bool) {
+        if self.sampler {
+            return;
+        }
+        let opt = crate::perf_flags::opt_view_mirror();
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
-            && stride.is_none()
+            && !is_buf
             && self
                 .is_buffer
                 .get(word)
@@ -1374,7 +1401,7 @@ impl HostHeap {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
+        let was = if is_buf {
             if let Some(w) = self.is_buffer.get(word) {
                 w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1391,6 +1418,58 @@ impl HostHeap {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(index);
+        }
+    }
+
+    /// Records title slot `index` for deferred mirroring while the previous
+    /// presented frame is still on the GPU. Re-checks
+    /// [`crate::host::present_overlap_active`] under `self.deferred` so no
+    /// entry can be stranded after `finish_present_wait` clears the watermark.
+    fn defer_slot(&self, index: u32, handle: u64, by: By, again: bool) -> bool {
+        let mut deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::host::present_overlap_active() {
+            return false;
+        }
+        let is_draw = by == By::Draw;
+        deferred
+            .entry(index)
+            .and_modify(|e| {
+                e.handle = handle;
+                e.again |= again;
+                e.draw |= is_draw;
+                if is_draw || (e.by != By::Draw && by != By::Drain) || by == By::Write {
+                    e.by = by;
+                }
+            })
+            .or_insert(DeferredMirror {
+                handle,
+                by,
+                draw: is_draw,
+                again,
+            });
+        true
+    }
+
+    /// Replays all title-slot mirrors deferred during the previous frame's
+    /// GPU execution. Called only after that frame has landed and
+    /// `PRESENT_WAIT_TARGET` has been cleared to 0.
+    pub(crate) fn flush_deferred(&self) {
+        let pending = {
+            let mut deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if deferred.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *deferred)
+        };
+        for (index, d) in pending {
+            if d.draw && d.by == By::Draw {
+                let _ = self.make_from(index, d.handle, By::Draw, d.again);
+            } else {
+                let view = self.make_from(index, d.handle, d.by, d.again);
+                if d.draw && view.as_ref().is_some_and(View::is_buffer) {
+                    let _ = self.make_from(index, d.handle, By::Draw, false);
+                }
+            }
         }
     }
 
@@ -1723,7 +1802,22 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        let would_change = again || prev_made != current;
+        if (would_change || (for_draw && view.is_none()))
+            && crate::host::present_overlap_active()
+            && self.defer_slot(index, handle, by, again)
+        {
+            if by == By::Write {
+                self.note_buffer_cpu(index, view.as_ref().and_then(view_stride).is_some());
+            } else if for_draw
+                && let Some(ref v) = view
+                && v.is_buffer()
+            {
+                ensure_buffer_shadow(v);
+            }
+            return view;
+        }
+        if would_change && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
         let Some(view) = view else {
@@ -3416,6 +3510,32 @@ fn constant_bytes(size: u32) -> u32 {
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
+/// Ensures a buffer view's host shadow copy exists without modifying any
+/// descriptor heap slot or write-combined table (used when `By::Draw` defers
+/// title-slot mirroring while the previous presented frame is still on the GPU).
+fn ensure_buffer_shadow(view: &View) {
+    match view {
+        &View::Constant(address, size) if size > 0 => {
+            let _ = find_in_list(address, u64::from(size));
+        }
+        View::Shader(resource, Some(_)) | View::Unordered(resource, _, Some(_)) => {
+            if let Some((data, len)) = crate::resource::buffer_bytes(*resource as crate::object::This)
+                && len > 0
+            {
+                let _ = find_in_list(data as u64, len);
+            }
+        }
+        View::Placed(_, resource, _) if resource[0] == 1 => {
+            if let Some((address, len)) = buffer_extent(view)
+                && len > 0
+            {
+                let _ = find_in_list(address, len);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;

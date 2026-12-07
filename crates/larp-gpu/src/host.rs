@@ -6182,6 +6182,10 @@ pub(crate) fn settle_now(why: usize) {
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
     host.settle(&mut submitted, why);
+    if PRESENT_WAIT_TARGET.load(Ordering::Acquire) != 0 {
+        PRESENT_WAIT_TARGET.store(0, Ordering::Release);
+        crate::descriptor::flush_deferred_mirrors();
+    }
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -6196,30 +6200,61 @@ pub(crate) fn settle_for_suspend() {
 }
 
 /// `LARP_PRESENT_WAIT`: cross-frame overlap guard against descriptor-slot flicker (#433):
-/// - `1` (default): wait in `Host::present` until the presented frame's flights have landed
-///   (eliminates black texture/window flicker and lighting flicker).
-/// - `3`: defer the wait until the next frame's first `Host::submit` (after `card_before`,
-///   before `sends_signal`) so uploads still overlap the previous frame on the GPU.
+/// - `3` (default): allow frame `N+1` CPU logic and command-list recording to overlap
+///   frame `N` on the GPU while deferring `HostHeap` title-slot writes until frame `N`
+///   lands at the start of frame `N+1`'s first `Host::submit` (before any GPU buffer/texture
+///   mutation).
+/// - `1`: wait in `Host::present` until the presented frame's flights have landed.
 /// - `0`: off (unlimited cross-frame overlap under `late()`).
 fn present_wait_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_PRESENT_WAIT").ok().as_deref().map(str::trim) {
             Some("0") | Some("off") | Some("false") => 0,
-            Some("3") => 3,
-            Some("1") | Some("on") | Some("true") | None | Some("") => 1,
+            Some("1") => 1,
+            Some("3") | Some("on") | Some("true") | None | Some("") => 3,
             Some(other) => {
-                tracing::warn!("present wait: LARP_PRESENT_WAIT={other} unknown; using 1");
-                1
+                tracing::warn!("present wait: LARP_PRESENT_WAIT={other} unknown; using 3");
+                3
             }
         };
-        tracing::info!("present wait: LARP_PRESENT_WAIT={mode} (0=off, 1=wait at present, 3=wait before next frame lists)");
+        tracing::info!(
+            "present wait: LARP_PRESENT_WAIT={mode} (0=off, 1=wait at present, 3=CPU overlap with deferred descriptor writes)"
+        );
         mode
     })
 }
 
 /// Submission watermark recorded at `Present` for `LARP_PRESENT_WAIT=3`.
 static PRESENT_WAIT_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True while `LARP_PRESENT_WAIT=3` has a presented frame still in flight on
+/// the GPU. Title-slot writes to `HostHeap` defer until the presented frame
+/// lands so frame `N+1`'s CPU setup cannot overwrite descriptors frame `N`
+/// is still reading on the GPU (#433).
+pub(crate) fn present_overlap_active() -> bool {
+    let target = PRESENT_WAIT_TARGET.load(Ordering::Acquire);
+    target != 0 && FINISHED.load(Ordering::Acquire) < target
+}
+
+/// Waits for any pending `LARP_PRESENT_WAIT=3` presented frame to land,
+/// clears the overlap watermark, and flushes all deferred `HostHeap`
+/// title-slot writes before frame `N+1` mutates GPU buffers or descriptors.
+fn finish_present_wait() {
+    let wait_for = PRESENT_WAIT_TARGET.load(Ordering::Acquire);
+    if wait_for == 0 {
+        return;
+    }
+    if FINISHED.load(Ordering::Acquire) < wait_for {
+        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= wait_for);
+    }
+    // Clear the watermark only after `wait_for` has landed, then flush every
+    // title-slot mirror deferred during the overlap window. Any concurrent
+    // `defer_slot` checks `present_overlap_active()` under `HostHeap::deferred`
+    // so nothing can be stranded between clearing the watermark and draining.
+    PRESENT_WAIT_TARGET.store(0, Ordering::Release);
+    crate::descriptor::flush_deferred_mirrors();
+}
 
 /// Applies `LARP_PRESENT_WAIT` right after a frame is presented (`flown == 0`
 /// takes the highest flight currently queued in `LINE`, used by the FG path).
@@ -6250,7 +6285,12 @@ fn after_present_wait(flown: u64) {
     if mode == 1 {
         relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= target);
     } else if mode == 3 {
-        PRESENT_WAIT_TARGET.fetch_max(target, Ordering::AcqRel);
+        if PRESENT_WAIT_TARGET.load(Ordering::Acquire) != 0 {
+            finish_present_wait();
+        }
+        if FINISHED.load(Ordering::Acquire) < target {
+            PRESENT_WAIT_TARGET.store(target, Ordering::Release);
+        }
     }
 }
 
@@ -10145,17 +10185,21 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(runs) {
-            if why == WHY_READ {
-                #[cfg(feature = "diagnostics")]
-                let read_settle = ReadSettle::begin(runs);
-                // Only until the flights that may write what is read have
-                // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
-                #[cfg(feature = "diagnostics")]
-                read_settle.end();
-            } else {
-                self.settle(&mut submitted, why);
+            finish_present_wait();
+        } else {
+            finish_present_wait();
+            if let Some(why) = late_blocked(runs) {
+                if why == WHY_READ {
+                    #[cfg(feature = "diagnostics")]
+                    let read_settle = ReadSettle::begin(runs);
+                    // Only until the flights that may write what is read have
+                    // landed: their copy-back's end, not the card's other work.
+                    relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                    #[cfg(feature = "diagnostics")]
+                    read_settle.end();
+                } else {
+                    self.settle(&mut submitted, why);
+                }
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
@@ -10502,14 +10546,6 @@ impl Host {
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
-        }
-        if late && present_wait_mode() == 3 {
-            let wait_for = PRESENT_WAIT_TARGET.swap(0, Ordering::AcqRel);
-            if wait_for != 0 && FINISHED.load(Ordering::Acquire) < wait_for {
-                let waiting = std::time::Instant::now();
-                relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= wait_for);
-                settled += waiting.elapsed();
-            }
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();

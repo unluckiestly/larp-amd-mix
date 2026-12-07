@@ -242,7 +242,15 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 unsafe extern "C" {
     fn larp_d3d12ma_ready(heaps: *mut c_void, which: i32) -> u32;
+    fn larp_d3d12ma_unready(heaps: *mut c_void, which: i32, idle_ms: u64) -> u32;
+    fn larp_d3d12ma_wait(ms: u32);
 }
+
+/// How long a heap made ahead may wait for a block to take it before it is let go.
+const AHEAD_IDLE_MS: u64 = 30_000;
+/// The longest the thread that makes heaps ahead waits for a pool to make a block: it looks again at the
+/// card's budget (and at the age of the heaps made ahead) that often.
+const AHEAD_LOOK_MS: u32 = 500;
 
 /// A switch that is on unless set to `0`/`off`/empty.
 fn flag_on(name: &str) -> bool {
@@ -260,19 +268,31 @@ pub(crate) fn prereserve() -> bool {
     *ON.get_or_init(|| flag_on("LARP_TEX_PRERESERVE"))
 }
 
-/// Made once, from the first texture's allocator.
+/// Made once, from the first texture's allocator. Wakes when a pool makes a block (which takes the heap made
+/// ahead, so the next is wanted), or at most every [`AHEAD_LOOK_MS`]. Each wake it:
+///
+/// - lets go of the heaps made ahead if the card is over its target (`cardmem::may_grow(0)` is false), and of
+///   those that have waited [`AHEAD_IDLE_MS`] for a block to take them (the pool then makes none until it makes
+///   a block again);
+/// - makes a heap for a pool only if `cardmem::may_grow(BLOCK)` says one more fits, asked again before each
+///   pool: heaps made ahead are counted by [`bytes`] from the moment they are made, so each one is in the
+///   figures the next pool is asked with.
 fn spare_thread(allocator: &'static Allocator) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("texture heaps ahead".into()).spawn(move || {
             let mut made = 0u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                if !crate::cardmem::may_grow(BLOCK) {
-                    continue;
-                }
+                // SAFETY: a plain wait on the event made when PRERESERVE was set.
+                unsafe { larp_d3d12ma_wait(AHEAD_LOOK_MS) };
+                let over = !crate::cardmem::may_grow(0);
                 for which in 0..3 {
                     // SAFETY: the allocator lives for the run; its pools lock for themselves.
+                    unsafe { larp_d3d12ma_unready(allocator.0, which, if over { 0 } else { AHEAD_IDLE_MS }) };
+                    if over || !crate::cardmem::may_grow(BLOCK) {
+                        continue;
+                    }
+                    // SAFETY: as above.
                     if unsafe { larp_d3d12ma_ready(allocator.0, which) } != 0 {
                         made += 1;
                         if made <= 3 || made % 50 == 0 {

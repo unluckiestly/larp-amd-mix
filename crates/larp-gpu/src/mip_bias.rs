@@ -1,7 +1,6 @@
 //! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler`/`CreateSamplerX`, the console samplers of
-//! `crate::sampler::console`), off by default. Unset or empty: the title's own
-//! bias, the descriptor untouched.
+//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
+//! empty: the title's own bias, the descriptor untouched.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -11,17 +10,23 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
-//! The offset is added to the title's own bias and the sum clamped to the
-//! D3D12 range. Kept as the title made them: comparison samplers, minimum and
-//! maximum reduction samplers, samplers whose LOD range is flat (no mip
-//! filter, or `min_lod >= max_lod`), and point samplers (point minification
-//! and magnification, not anisotropic).
+//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
+//! on top of any in-game `manual_mip_bias` or title upscaler bias already
+//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! Kept as the title made them: comparison samplers, minimum and maximum
+//! reduction samplers, samplers whose LOD range is flat (no mip filter, or
+//! `min_lod >= max_lod`), and point samplers (point minification and
+//! magnification, not anisotropic).
 //!
-//! Static samplers in root signatures are not touched. One INFO line says the
-//! mode; once, after 30 s or 256 samplers, a second gives the histogram of the
-//! title's own biases and how many were changed or kept, and why.
+//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
+//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
+//! populate the ratio). Samplers created before the first upscaler reset or
+//! dispatch receive offset `0.0` until recreated; static samplers in root
+//! signatures are not touched. One INFO line logs the mode; once, after 30 s
+//! or 256 samplers, a second logs the histogram of incoming title biases and
+//! changed/kept counts, after which the enabled path is lock-free.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +44,9 @@ const MAX_OFFSET: f32 = 16.0;
 /// The scene's width over the display's width while DLSS/FSR is active, as f32
 /// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+/// Set once the one-time histogram summary has been logged so steady-state
+/// sampler creation never touches the stats mutex.
+static SUMMARISED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
@@ -63,42 +71,10 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
-/// A mode as one word: the tag above, the offset's bits below.
-fn pack(mode: Mode) -> u64 {
-    match mode {
-        Mode::Off => 0,
-        Mode::Auto => 1 << 32,
-        Mode::AutoSoft => 2 << 32,
-        Mode::Offset(v) => 3 << 32 | u64::from(v.to_bits()),
-    }
-}
-
-fn unpack(word: u64) -> Mode {
-    match word >> 32 {
-        1 => Mode::Auto,
-        2 => Mode::AutoSoft,
-        3 => Mode::Offset(f32::from_bits(word as u32)),
-        _ => Mode::Off,
-    }
-}
-
-fn cell() -> &'static AtomicU64 {
-    static CELL: OnceLock<AtomicU64> = OnceLock::new();
-    CELL.get_or_init(|| AtomicU64::new(pack(std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))))
-}
-
-/// The mode set at start or via [`set`] (one atomic load).
+/// The mode configured by `LARP_MIP_BIAS` at startup.
 fn mode() -> Mode {
-    unpack(cell().load(Relaxed))
-}
-
-/// Updates the active mode to `value` (for samplers made from now on).
-#[allow(dead_code)]
-pub(crate) fn set(value: &str) {
-    let new = parse(value);
-    if unpack(cell().swap(pack(new), Relaxed)) != new {
-        tracing::info!("LARP_MIP_BIAS: {} (samplers made from now on; full effect at the next start)", describe(new));
-    }
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
@@ -229,7 +205,7 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one atomic load.
+/// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let mode = mode();
     if mode == Mode::Off {
@@ -237,6 +213,9 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     }
     let ratio = render_ratio();
     let (out, verdict) = apply(desc, offset(mode, ratio));
+    if SUMMARISED.load(Relaxed) {
+        return out;
+    }
     let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
     let first = *stats.first.get_or_insert_with(Instant::now);
     if !stats.announced {
@@ -251,6 +230,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     stats.add(desc.MipLODBias, verdict);
     if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
         stats.summarised = true;
+        SUMMARISED.store(true, Relaxed);
         tracing::info!("{}", stats.summary());
     }
     out
@@ -281,9 +261,6 @@ mod tests {
         assert_eq!(parse("-1.5"), Mode::Offset(-1.5));
         assert_eq!(parse("0.5"), Mode::Offset(0.5));
         assert_eq!(parse("-99"), Mode::Offset(-MAX_OFFSET));
-        for mode in [Mode::Off, Mode::Auto, Mode::AutoSoft, Mode::Offset(-2.25)] {
-            assert_eq!(unpack(pack(mode)), mode);
-        }
     }
 
     #[test]

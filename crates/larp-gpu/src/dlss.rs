@@ -309,10 +309,7 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    let taken = taken();
-    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(taken) != OWN;
-    crate::mip_bias::set_scale(active.then(|| f32::from_bits(taken as u32)));
-    active
+    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x

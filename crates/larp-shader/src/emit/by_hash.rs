@@ -627,14 +627,46 @@ mod tests {
     /// above the class, and no replacement of the atlas keeps the console's `class << 6 | value`.
     #[test]
     fn shadow_atlas_keeps_the_visibility_in_the_high_bits() {
-        let rule = CODE
-            .iter()
-            .find(|r| r.fnv == 0x342a_9848_c7dc_1377 && r.from == 0x6f94)
-            .expect("the rule of e6ac855a4cddb16d's atlas store");
-        let mut bytes: Vec<u8> = rule.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
-        let insts = crate::gfx10::decode(&bytes).unwrap();
-        assert_eq!(insts[0].text(false), "v_lshl_or_b32 v6, v6, 2, v7");
+        // The rules of the two translated writers, in table order: e6ac855a4cddb16d
+        // (ScreenSpaceOnlyCheckerboard) shifts the value it stores with class 0 and puts the
+        // value above the class in the one it encodes; eb9a057a81d18c42 (ScreenSpaceOnlyFullRes)
+        // shifts the value it stores with class 0, with the exec save it drops read from the one
+        // it keeps.
+        let text = |fnv: u64| -> Vec<String> {
+            CODE.iter()
+                .filter(|r| r.fnv == fnv)
+                .flat_map(|r| {
+                    let mut bytes: Vec<u8> = r.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm
+                    let insts = crate::gfx10::decode(&bytes).unwrap();
+                    insts[..insts.len() - 1]
+                        .iter()
+                        .map(|i| i.text(false))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        assert_eq!(
+            text(0x342a_9848_c7dc_1377),
+            [
+                "s_and_b32 s39, s80, exec_lo",
+                "s_mov_b32 s36, exec_lo",
+                "v_fma_f32 v9, lit(0x427c0000), v9, 0.5",
+                "v_cvt_u32_f32 v5, v9",
+                "v_lshlrev_b32 v5, 2, v5",
+                "v_lshl_or_b32 v6, v6, 2, v7",
+            ]
+        );
+        assert_eq!(
+            text(0x40c3_10aa_bce1_82f4),
+            [
+                "s_mov_b64 s[36:37], exec",
+                "v_fma_f32 v5, lit(0x427c0000), v5, 0.5",
+                "v_cvt_u32_f32 v5, v5",
+                "v_lshlrev_b32 v5, 2, v5",
+                "s_mov_b64 exec, s[36:37]",
+            ]
+        );
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
         for hash in [

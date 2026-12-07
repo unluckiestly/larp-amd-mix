@@ -248,8 +248,9 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
-/// slot is given back and its resource let go when its kept view is
-/// dropped, which only the order of lists does ([`retire`]).
+/// slot is made null by [`Kept::drop`], then given back and its resource
+/// let go when its kept view is dropped, which only the order of lists
+/// does ([`retire`]).
 pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
@@ -910,6 +911,21 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    /// Overwrites the staged descriptor with a matching null view before
+    /// `Staged::drop` returns the slot to `heap.free` and retires its
+    /// resource, so a returned staging slot never retains a dangling
+    /// descriptor to a destroyed host resource.
+    fn drop(&mut self) {
+        if self.staged.resource.is_some()
+            && let Some(heap) = heap()
+        {
+            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at

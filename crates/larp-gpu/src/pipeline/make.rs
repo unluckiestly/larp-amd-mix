@@ -2461,13 +2461,34 @@ unsafe extern "system" fn compiler_crashed(
         }
         // Only a fault of AMD's compiler itself: any other code's access
         // violation is left to its own handlers (or to end the run).
+        // Also catch indirect calls to NULL (`call rax` with rax == 0, e.g.
+        // `amdxc64.dll+0x63028f -> 0x0`), where `Rip < 0x10000` and the return
+        // address at `[Rsp]` lies inside `amdxc64.dll`.
         #[cfg(target_arch = "x86_64")]
-        {
-            let rip = (*(*info).ContextRecord).Rip;
-            if rip < AMDXC_BASE.load(Ordering::Relaxed) || rip >= AMDXC_END.load(Ordering::Acquire) {
+        let fault_rip = {
+            let base = AMDXC_BASE.load(Ordering::Relaxed);
+            let end = AMDXC_END.load(Ordering::Acquire);
+            let ctx = &*(*info).ContextRecord;
+            let rip = ctx.Rip;
+            if rip >= base && rip < end {
+                rip
+            } else if rip < 0x10000
+                && record.ExceptionInformation[0] == 8
+                && ctx.Rsp >= 0x10000
+                && (ctx.Rsp & 7) == 0
+            {
+                // SAFETY: `ctx.Rsp` is the faulting worker thread's live stack
+                // pointer right after `call 0x0`, holding its return address.
+                let caller = *(ctx.Rsp as *const u64);
+                if caller >= base && caller < end {
+                    caller
+                } else {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+            } else {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-        }
+        };
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
         if slot >= MAX_SLOTS {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -2475,8 +2496,7 @@ unsafe extern "system" fn compiler_crashed(
         let _ = COMPILING.try_with(|c| c.set(false));
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: the system passes a live context.
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(fault_rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
         let event = CRASH_EVENT.load(Ordering::Acquire);
         if event != 0 {

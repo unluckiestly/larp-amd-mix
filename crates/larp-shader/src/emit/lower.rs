@@ -6668,9 +6668,13 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let c = self.cur;
         let i32t = self.s.t.i32;
+        if pick == [0, 1, 2, 3] {
+            return x;
+        }
         if pick.iter().all(|&q| q == pick[0]) {
             let k = self.s.m.i32(pick[0]);
-            return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            let r = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            return self.quad_read_guarded(x, r, pick);
         }
         // the exchange each position reads through: 0 its own lane, 1 across x, 2 across y,
         // 3 the diagonal
@@ -6685,7 +6689,7 @@ impl<'a> Lower<'a> {
         }
         let read = |d: u32| across[d as usize].expect("made above");
         if by.iter().all(|&d| d == by[0]) {
-            return read(by[0]);
+            return self.quad_read_guarded(x, read(by[0]), pick);
         }
         let pos = self.quad_position();
         let mut r = read(by[0]);
@@ -6696,7 +6700,57 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, read(by[p as usize]), r);
             }
         }
-        r
+        self.quad_read_guarded(x, r, pick)
+    }
+
+    /// Guards a pixel-shader quad read inside a divergent branch: if the
+    /// source lane in the 2x2 quad is inactive (neither in `waveActiveBallot`
+    /// nor a helper lane running in whole-quad mode), falls back to this
+    /// lane's own value `x` instead of reading undefined/garbage neighbor bits.
+    /// No-op outside pixel shaders or in blocks that all lanes execute.
+    fn quad_read_guarded(&mut self, x: V, r: V, pick: [u32; 4]) -> V {
+        if !self.s.pixel || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir]) {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
+        let pattern = pick
+            .iter()
+            .enumerate()
+            .fold(0u32, |p, (i, &l)| p | ((l & 3) << (2 * i)));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let src_in_quad = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let src_in_quad = self.s.m.bin(c, Bin::And, src_in_quad, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, src_in_quad);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        // Extract bit `src` from the 64-bit waveActiveBallot `(lo, hi)` (works for both wave32 and wave64).
+        let k32 = self.s.m.i32(32);
+        let k31 = self.s.m.i32(31);
+        let zero = self.s.m.i32(0);
+        let in_hi = self.s.m.cmp(c, pred::UGE, src, k32);
+        let word = self.s.m.select(c, in_hi, hi, lo);
+        let bit_idx = self.s.m.bin(c, Bin::And, src, k31);
+        let shifted = self.s.m.bin(c, Bin::LShr, word, bit_idx);
+        let bit = self.s.m.bin(c, Bin::And, shifted, one);
+        let ok = self.s.m.cmp(c, pred::NE, bit, zero);
+        // `waveActiveBallot` excludes helper lanes, whereas whole-quad mode
+        // keeps helper lanes live for derivatives: treat a helper neighbor as
+        // present via a quad read of `isHelperLane.i1`.
+        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper_i32 = self.s.m.select(c, helper, one, zero);
+        let src_helper = self.quad_pick(helper_i32, src_in_quad);
+        let c = self.cur;
+        let src_helper = self.s.m.cmp(c, pred::NE, src_helper, zero);
+        let ok = self.s.m.select(c, ok, yes, src_helper);
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x`, the value of the VGPR value `v`, in lanes 0, 1 and 2 of this lane's quad (lanes

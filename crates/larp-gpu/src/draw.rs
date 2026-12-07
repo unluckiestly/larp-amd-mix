@@ -1715,7 +1715,11 @@ struct Picks {
     /// `LARP_HEAP_PASS_FAST`: the keys of `by_watch` in order by their start, and the longest of them, so that
     /// the watches a change meets are found by a range of the index instead of a scan of all the watches.
     watch_index: std::collections::BTreeSet<(u64, u64)>,
+    /// The longest watch in `watch_index`, at most: it can only be too long (a watch that left was the longest),
+    /// which costs a wider range and no wrong answer. `longest_stale` says the longest one left, and the pass
+    /// works it out again before it uses it.
     watch_longest: u64,
+    longest_stale: bool,
     /// `LARP_HEAP_PASS_FAST`: counts the changes of the set of spans (a copy that gains or loses its first view,
     /// or whose lowest beginning or highest end moves), and the list of spans kept for the epoch it was made at.
     spans_epoch: u64,
@@ -1791,6 +1795,9 @@ impl Picks {
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
                 self.watch_index.remove(&was.watch);
+                if was.watch.1.saturating_sub(was.watch.0) >= self.watch_longest {
+                    self.longest_stale = true;
+                }
             }
         }
         Some(was)
@@ -3769,14 +3776,23 @@ impl State {
                 if !changes.is_empty() {
                     let changes = joined(changes);
                     if crate::perf_flags::heap_pass_fast() {
+                        if picks.longest_stale {
+                            picks.watch_longest = picks.watch_index.iter().map(|w| w.1.saturating_sub(w.0)).max().unwrap_or(0);
+                            picks.longest_stale = false;
+                        }
                         // The watches that meet a change `[c0, c1)` begin before `c1` and, being at most
-                        // `watch_longest` long, no earlier than `c0 - watch_longest`.
+                        // `watch_longest` long, no earlier than `c0 - watch_longest`. A watch that meets
+                        // several changes is taken once.
+                        let mut met: Vec<(u64, u64)> = Vec::new();
                         for &(c0, c1) in &changes {
                             let low = (c0.saturating_sub(picks.watch_longest), 0);
-                            for &(w0, w1) in picks.watch_index.range(low..(c1, 0)) {
-                                if w1 > c0 && let Some(at) = picks.by_watch.get(&(w0, w1)) {
-                                    slots.extend(at.iter().copied());
-                                }
+                            met.extend(picks.watch_index.range(low..(c1, 0)).filter(|&&(_, w1)| w1 > c0));
+                        }
+                        met.sort_unstable();
+                        met.dedup();
+                        for watch in met {
+                            if let Some(at) = picks.by_watch.get(&watch) {
+                                slots.extend(at.iter().copied());
                             }
                         }
                     } else {

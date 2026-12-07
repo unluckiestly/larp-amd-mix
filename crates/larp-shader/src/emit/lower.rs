@@ -6963,6 +6963,143 @@ impl<'a> Lower<'a> {
     }
 
     /// The float value of a register value.
+    /// Whether the four channels `reg..reg + 4` of an `image_store` are all
+    /// modifier-free copies of one bit-assembled word (e.g. R9G9B9E5 packed
+    /// into R32_UINT). Inspects only the instruction's channel SSA values.
+    fn packed_word_channels(&self, inst: &Inst, reg: u8) -> Option<[Value; 4]> {
+        let writer = |v: Value| {
+            self.x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let is_plain_valu = |f: &crate::gfx10::Valu| {
+            f.neg == 0
+                && f.abs == 0
+                && f.neg_hi == 0
+                && f.opsel == 0
+                && f.opsel_hi == 0
+                && !f.clamp
+                && f.omod == 0
+                && f.sdwa.is_none()
+                && f.dpp.is_none()
+        };
+        // Follow only modifier-free whole-register `v_mov_b32` copies back to
+        // the defining instruction; any modifier stops traversal.
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                if !is_plain_valu(f) {
+                    return v;
+                }
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => match w.read(Reg::V(reg)) {
+                        Some(from) => v = from,
+                        None => return v,
+                    },
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let channels = [
+            inst.read(Reg::V(reg))?,
+            inst.read(Reg::V(reg.checked_add(1)?))?,
+            inst.read(Reg::V(reg.checked_add(2)?))?,
+            inst.read(Reg::V(reg.checked_add(3)?))?,
+        ];
+        let first = source(channels[0]);
+        for &ch in &channels[1..] {
+            if source(ch) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        let def = writer(first)?;
+        let Fields::Valu(df) = &def.fields else {
+            return None;
+        };
+        (ASSEMBLY.contains(&def.name()) && is_plain_valu(df)).then_some(channels)
+    }
+
+    /// Whether the image descriptor `src` also has any regular float image
+    /// access elsewhere in the program, ruling out an `R32_UINT` packed-word view.
+    fn has_other_float_image_use(&self, src: &Source, current: (usize, usize)) -> bool {
+        let load_info = |s: &Source| match s {
+            Source::Loaded { load, first } | Source::Fetched { load, first } => self
+                .scalar
+                .get(load)
+                .map(|a| (a.param, a.dynamic.is_none().then_some(a.offset + 4 * u32::from(*first)))),
+            _ => None,
+        };
+        let leaf_may_alias = |a: &Source, b: &Source| match (load_info(a), load_info(b)) {
+            (Some((pa, Some(oa))), Some((pb, Some(ob)))) => pa == pb && oa == ob,
+            (Some((pa, _)), Some((pb, _))) => pa == pb,
+            _ => true,
+        };
+        let src_leaves = src.leaves();
+        if src_leaves.is_empty() {
+            return false;
+        }
+        self.x.res.descriptors.iter().any(|d| {
+            if d.site == current || d.role != Role::Resource {
+                return false;
+            }
+            let d_leaves = d.source.leaves();
+            let aliases = !d_leaves.is_empty()
+                && src_leaves
+                    .iter()
+                    .any(|a| d_leaves.iter().any(|b| leaf_may_alias(a, b)));
+            if !aliases {
+                return false;
+            }
+            let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            match &i.fields {
+                Fields::Image { data, dmask, d16, .. } => {
+                    let name = i.name();
+                    if name.starts_with("image_sample") || name.starts_with("image_gather") {
+                        return true;
+                    }
+                    if name.starts_with("image_load") {
+                        return *d16 || !self.image_load_read_as_int(i);
+                    }
+                    if name.starts_with("image_store") {
+                        if *d16 || *dmask != 0xF {
+                            return true;
+                        }
+                        let Operand::Vector { reg, .. } = *data else {
+                            return true;
+                        };
+                        return self.packed_word_channels(i, reg).is_none();
+                    }
+                    *d16
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Returns the four channel SSA values of `image_store` at `inst` when all
+    /// four channels are modifier-free copies of one bit-assembled word and
+    /// `src` has no conflicting float image use elsewhere in the program.
+    fn packed_word(&self, inst: &Inst, site: (usize, usize), src: &Source, reg: u8) -> Option<[Value; 4]> {
+        if self.has_other_float_image_use(src, site) {
+            return None;
+        }
+        self.packed_word_channels(inst, reg)
+    }
+
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
             return Ok(f);
@@ -13258,6 +13395,35 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
+            // A single bit-assembled word replicated to all four channels is a
+            // packed texel written to an integer view (e.g. R9G9B9E5 into
+            // R32_UINT): emit `textureStore.i32` so NaN bit patterns are
+            // preserved verbatim rather than flushed/quieted through float.
+            if !*d16 && let Some(channels) = self.packed_word(inst, site, src, reg) {
+                let xs = [
+                    self.i32_of(channels[0])?,
+                    self.i32_of(channels[1])?,
+                    self.i32_of(channels[2])?,
+                    self.i32_of(channels[3])?,
+                ];
+                let h = self.handle(site, src, false, (props.0, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend(xs);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
@@ -16238,6 +16404,107 @@ mod int_image_load_tests {
             names.iter().any(|n| n == "dx.op.unary.f32"),
             "v_cvt_rpi_i32_f32 should emit floor (dx.op.unary.f32): {names:?}"
         );
+    }
+
+    /// Minimal compute shader that loads a 2D UAV image descriptor into
+    /// s[16:23], initializes v1..v2 coords from root constants, runs `setup`
+    /// to populate v[4:7], and executes
+    /// `image_store v[4:7], v[1:2], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D`.
+    fn emit_image_store_cs(setup: &[u32]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx8(16, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(setup);
+        // image_store (MIMG op 0x08), dmask=0xf, dim=1 (2D), vdata=v4, vaddr=v1, srsrc=s16
+        let mimg_w0 = (0x3cu32 << 26) | (1u32 << 3) | (0xfu32 << 8) | (0x08u32 << 18);
+        let mimg_w1 = (1u32) | (4u32 << 8) | ((16u32 >> 2) << 16);
+        words.push(mimg_w0);
+        words.push(mimg_w1);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn packed_word_image_store_emits_texture_store_i32() {
+        // v_or_b32 v4, v1, v2; v_mov_b32 v5, v4; v_mov_b32 v6, v4; v_mov_b32 v7, v4
+        let names = dxil_names(&emit_image_store_cs(&[
+            vop2(0x1c, 4, 2, 256 + 1),
+            vop1(0x001, 5, 256 + 4),
+            vop1(0x001, 6, 256 + 4),
+            vop1(0x001, 7, 256 + 4),
+        ]));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn regular_float_image_store_stays_texture_store_f32() {
+        // v_add_f32 v4, v1, v2; v_mov_b32 v5, v4; v_mov_b32 v6, v4; v_mov_b32 v7, v4
+        let names = dxil_names(&emit_image_store_cs(&[
+            vop2(0x03, 4, 2, 256 + 1),
+            vop1(0x001, 5, 256 + 4),
+            vop1(0x001, 6, 256 + 4),
+            vop1(0x001, 7, 256 + 4),
+        ]));
+        assert!(names.iter().any(|n| n == "dx.op.textureStore.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureStore.i32"), "{names:?}");
     }
 }
 

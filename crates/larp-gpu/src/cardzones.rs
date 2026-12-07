@@ -65,6 +65,8 @@
 //! start (`d3d12_command_list_EndQuery`). A stretch runs to the
 //! next mark, so it holds what the title recorded after the work it is
 //! named for (clears, copies, barriers) and the layer's own work there.
+//! The layer's upscaler is the exception: a mark behind it
+//! ([`AFTER_UPSCALER`]) ends its stretch where its work ends.
 //! Marks a full list could not take are counted ([`FULL`]): their work is
 //! in the stretch of the list's last mark. With the sums on, the time
 //! between the end of one list and the start of the next on a queue goes
@@ -101,6 +103,13 @@ use windows::core::Interface;
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
+
+/// The mark behind the layer's answer to the title's upscaler dispatch
+/// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
+/// there to its next draw or dispatch (copies, clears, barriers), which
+/// the stretches of the upscaler and of the layer's work with it would
+/// hold otherwise.
+pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
@@ -988,5 +997,37 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{AFTER_UPSCALER, START};
+    use crate::ffx::Library;
+
+    /// The card's time is summed by a mark's name: two kinds of work under
+    /// one name are one row, and a name changed changes the rows a report
+    /// is read by.
+    #[test]
+    fn the_upscalers_and_the_work_around_them_have_card_names_of_their_own() {
+        let names = [
+            START,
+            crate::dlss::CARD_UPSCALING,
+            crate::fsr::card_name(Library::Amd),
+            crate::fsr::card_name(Library::Ditto),
+            crate::dlssfg::CARD_INPUTS,
+            AFTER_UPSCALER,
+            crate::hudless::CARD_COPY,
+        ];
+        let wanted = [
+            "list start, before a draw or dispatch",
+            "layer: DLSS upscaling",
+            "layer: FSR upscaling",
+            "layer: DittoSR upscaling",
+            "layer: frame generation's copies of depth and motion vectors",
+            "the title's work behind its upscaler dispatch",
+            "layer: frame generation's copy of the colour without the interface",
+        ];
+        assert_eq!(names, wanted);
     }
 }

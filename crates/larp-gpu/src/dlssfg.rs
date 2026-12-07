@@ -1418,6 +1418,35 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// A batch ends with the title's picture. If the next frame arrives first,
+/// take that picture and discard any remaining interpolated ones.
+fn take_late(waiting: &mut VecDeque<(Instant, Shown)>) -> Option<(Shown, usize)> {
+    let (_, last) = waiting.pop_back()?;
+    debug_assert!(last == Shown::Kept);
+    let skipped = waiting.len();
+    waiting.clear();
+    Some((last, skipped))
+}
+
+#[cfg(test)]
+#[test]
+fn catch_up_reuses_the_picture_queue_across_frames() {
+    let now = Instant::now();
+    let mut waiting = VecDeque::with_capacity(5);
+    let capacity = waiting.capacity();
+    for pending in [0, 1, 5, 2, 0] {
+        for index in 1..pending {
+            waiting.push_back((now, Shown::Generated(index)));
+        }
+        if pending > 0 {
+            waiting.push_back((now, Shown::Kept));
+        }
+        assert!(take_late(&mut waiting) == pending.checked_sub(1).map(|n| (Shown::Kept, n)));
+        assert!(waiting.is_empty());
+        assert_eq!(waiting.capacity(), capacity);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1681,17 +1710,12 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
-            match shown {
-                Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
-                }
-                Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                }
+        if let Some((shown, skipped)) = take_late(&mut self.waiting) {
+            if skipped != 0 {
+                DROPPED.fetch_add(skipped as u64, Relaxed);
             }
+            LATE.fetch_add(1, Relaxed);
+            self.show(host, shown);
         }
     }
 

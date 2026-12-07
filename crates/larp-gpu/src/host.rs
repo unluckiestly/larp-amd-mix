@@ -278,6 +278,8 @@ impl Spans {
     }
 }
 
+mod copy_stream;
+
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
 /// same offsets of the same buffer (the destinations are buffers of their
@@ -295,6 +297,33 @@ fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
 struct GenSpans {
     gen_id: u32,
     spans: Spans,
+}
+
+// Adapted from CNF-Larp (72dadfb). Prove that each destination is written
+// in ascending, disjoint spans. Different buffers may be interleaved.
+// Bound the scan's per-item work and keep the existing planner for all
+// other cases, including empty and overflowing spans.
+fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
+    let mut ends = [(0usize, 0u64); 8];
+    let mut used = 0;
+    for &(id, at, end, _) in items {
+        if end <= at || end == u64::MAX {
+            return false;
+        }
+        if let Some((_, last)) = ends[..used].iter_mut().find(|(key, _)| *key == id) {
+            if at < *last {
+                return false;
+            }
+            *last = end;
+        } else {
+            if used == ends.len() {
+                return false;
+            }
+            ends[used] = (id, end);
+            used += 1;
+        }
+    }
+    true
 }
 
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
@@ -334,6 +363,9 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 any_zero = true;
             }
             items.push((to, at, at.saturating_add(len), i as u32));
+        }
+        if n >= 16 && ordered_copies(items) {
+            return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
@@ -544,6 +576,25 @@ mod copy_runs_tests {
             }
         }
         runs
+    }
+
+    #[test]
+    fn ordered_copies_preserve_interleaved_destinations_and_reject_ambiguity() {
+        let mut batch: Vec<_> = (0..128u64).map(|i| ((i % 8) as usize, i / 8 * 4, 4)).collect();
+        let check = |batch: &[(usize, u64, u64)], ordered| {
+            let items: Vec<_> = batch.iter().enumerate()
+                .map(|(i, &(id, at, len))| (id, at, at.saturating_add(len), i as u32))
+                .collect();
+            assert_eq!(ordered_copies(&items), ordered);
+            assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), copy_runs_ref(batch));
+        };
+        check(&batch, true);
+        for tail in [(0, 63, 4), (0, 0, 4), (8, 64, 4), (0, 64, 0)] {
+            batch.push(tail);
+            check(&batch, false);
+            batch.pop();
+        }
+        assert!(!ordered_copies(&[(0, u64::MAX - 1, u64::MAX, 0)]));
     }
 
     #[test]
@@ -1989,13 +2040,162 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            require_ray_queries(&host.device);
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
         }
     })
     .as_ref()
+}
+
+/// What a host device's ray-tracing tier means for a run.
+#[derive(Debug, PartialEq, Eq)]
+enum RayQueries {
+    /// Tier 1.1 or above: the host runs the title's ray queries.
+    Supported,
+    /// Tier 1.0: the title reaches gameplay, but host ray tracing is off
+    /// (`crate::rt` needs 1.1), so indirectly lit places go dark.
+    Partial,
+    /// The tier could not be read: the run goes on, host ray tracing off.
+    Unknown,
+    /// No ray tracing, run anyway (`LARP_ALLOW_NO_RT`).
+    AllowedWithout,
+    /// No ray tracing: the run stops before the title stalls or crashes in
+    /// its first 3D scene.
+    Refused,
+}
+
+/// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
+/// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
+/// `LARP_ALLOW_NO_RT`.
+fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
+    match tier {
+        None => RayQueries::Unknown,
+        Some(t) if t >= D3D12_RAYTRACING_TIER_1_1.0 => RayQueries::Supported,
+        Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 => RayQueries::Partial,
+        Some(_) if allow_without => RayQueries::AllowedWithout,
+        Some(_) => RayQueries::Refused,
+    }
+}
+
+/// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), `None`
+/// if the query fails.
+pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32)
+    };
+    asked.is_ok().then_some(options.RaytracingTier.0)
+}
+
+/// A ray-tracing tier as it is written, `1.1` for 11.
+pub(crate) fn tier_text(tier: i32) -> String {
+    format!("{}.{}", tier / 10, tier % 10)
+}
+
+/// Where the GPUs larp supports are listed.
+const SUPPORTED_GPUS: &str = "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
+
+/// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
+/// lower on a capable card.
+const WINE_TIER: &str = " Under Wine/Proton the tier comes from vkd3d-proton: check that VKD3D_CONFIG has no \
+                         `nodxr` and that the driver is current.";
+
+/// The text a refused run stops with: the tier found, what larp needs, the
+/// cards it hits, where the supported GPUs are listed and how to run anyway.
+fn ray_queries_refusal(tier: i32, wine: bool) -> String {
+    format!(
+        "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and larp needs DXR \
+         (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
+         This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
+         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LARP_ALLOW_NO_RT=1 starts \
+         the title anyway, with host ray tracing off.{}",
+        tier_text(tier),
+        if wine { WINE_TIER } else { "" }
+    )
+}
+
+/// The warning a tier-1.0 run goes on with.
+fn ray_queries_partial(wine: bool) -> String {
+    format!(
+        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off, so \
+         indirectly lit places are dark. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
+        if wine { WINE_TIER } else { "" }
+    )
+}
+
+/// Stops the run on a host device with no ray tracing, unless
+/// `LARP_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
+/// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
+/// when the tier can't be read. `create()` has one caller, `host()`, which
+/// runs this; larp_shader's `Host` makes its own device and is not checked.
+fn require_ray_queries(device: &ID3D12Device) {
+    let tier = raytracing_tier(device);
+    let wine = on_wine();
+    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+        RayQueries::Supported => {}
+        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
+        RayQueries::Unknown => {
+            tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
+        }
+        RayQueries::AllowedWithout => tracing::warn!(
+            tier = %tier_text(tier.unwrap_or(0)),
+            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
+             dropped; expect stalls or a crash in 3D scenes"
+        ),
+        RayQueries::Refused => {
+            // The log is the process' stderr, so this one line reaches both.
+            tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
+            // A test binary on such a box fails that test instead of leaving.
+            if cfg!(test) {
+                panic!("host device below DXR tier 1.0");
+            }
+            std::process::exit(EXIT_UNSUPPORTED_GPU);
+        }
+    }
+}
+
+/// The process' exit code for a GPU without ray tracing (not 3: that is
+/// `abort()`'s on Windows and under Wine).
+const EXIT_UNSUPPORTED_GPU: i32 = 78;
+
+#[cfg(test)]
+#[test]
+fn only_a_device_without_ray_tracing_is_refused() {
+    let none = Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0);
+    assert_eq!(ray_queries(none, false), RayQueries::Refused);
+    assert_eq!(ray_queries(none, true), RayQueries::AllowedWithout);
+    for allow in [false, true] {
+        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_0.0), allow), RayQueries::Partial);
+        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0), allow), RayQueries::Supported);
+        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1), allow), RayQueries::Supported);
+        assert_eq!(ray_queries(None, allow), RayQueries::Unknown);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
+    let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
+    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LARP_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
+        assert!(native.contains(part), "{part:?} in {native}");
+    }
+    assert!(!native.contains("vkd3d"), "{native}");
+    assert!(ray_queries_refusal(0, true).contains("nodxr"));
+    assert!(ray_queries_partial(true).contains("nodxr") && !ray_queries_partial(false).contains("nodxr"));
+}
+
+#[cfg(test)]
+#[test]
+fn tiers_are_written_as_their_version() {
+    assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0), "1.1");
+    assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_0.0), "1.0");
+    assert_eq!(tier_text(0), "0.0");
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
@@ -3017,7 +3217,7 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -3035,19 +3235,20 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Whether each list of a submission runs and is timed on its own, slow
-/// ones logged with their commands (`LARP_GPU_TIMING`, diagnostics
-/// builds; the commands are noted with `LARP_D3D12_DRED` on).
-#[cfg(feature = "diagnostics")]
-fn timing() -> bool {
+/// `LARP_GPU_TIMING`: whether the timing run is on. In every build a
+/// queue's submissions then wait for the card one by one ([`late`] is off).
+/// In a diagnostics build each list of a submission also runs and is timed
+/// on its own, slow ones logged with their commands (the commands are noted
+/// with `LARP_D3D12_DRED` on). Read once per run.
+fn timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_GPU_TIMING").is_some())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_GPU_TIMING"))
 }
 
-/// [`timing`] for the other modules.
+/// [`timing_on`] for the other modules.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn timing_run() -> bool {
-    timing()
+    timing_on()
 }
 
 /// The heap a host resource was made in, as the device says
@@ -3086,7 +3287,7 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 /// Whether host objects are named: with device-removed data on, whose
 /// report names the allocations a page fault hit; with NVIDIA's Aftermath
 /// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
-/// address lay in, alive or destroyed; or with `LARP_NAME_OBJECTS` set
+/// address lay in, alive or destroyed; or with `LARP_NAME_OBJECTS` on
 /// (in every build), for a report taken outside the program: the same dump
 /// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
 /// the driver only with `debug_utils` in `VKD3D_CONFIG`).
@@ -3101,7 +3302,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_on() || aftermath_wanted() || larp_core::switch::on("LARP_NAME_OBJECTS")
     })
 }
 
@@ -4021,8 +4222,8 @@ impl Drop for Deferred {
 }
 
 /// Whether a queue's submissions go to the card without a wait for each:
-/// always but in the timing run (`LARP_GPU_TIMING`, which waits for
-/// every list on its own).
+/// always but in the timing run (`LARP_GPU_TIMING`, [`timing_on`]), which
+/// waits for every list on its own, in a build without diagnostics too.
 ///
 /// Every submission was prepared, sent, waited for and copied back before
 /// the next one was looked at, so the card stood idle while we prepared
@@ -4119,8 +4320,7 @@ impl Drop for Deferred {
 /// first's shaders (as on the console, where the card reads title memory
 /// when it runs, not when the list is submitted).
 pub(crate) fn late() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_GPU_TIMING").is_none())
+    !timing_on()
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -6054,6 +6254,18 @@ fn after_present_wait(flown: u64) {
     }
 }
 
+/// For tests: marks the line as being landed (a settle then waits), or
+/// done and tells the waiters, as the thread that lands flights does. The
+/// line is the process's: a settle in another test running meanwhile waits
+/// with it, for no longer than the landing lasts.
+#[cfg(test)]
+pub(crate) fn set_line_landing(landing: bool) {
+    line().settling = landing;
+    if !landing {
+        LINE_LANDED.notify_all();
+    }
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -7449,56 +7661,27 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let mut runs = copy_runs(copies);
-        if runs.is_empty() {
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let count = runs.len();
+        if count == 0 {
             return;
         }
-        let emit_run = |list: &ID3D12GraphicsCommandList,
-                        run: &mut [usize],
-                        local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
-            if opt {
-                if run.len() > 2 {
-                    run.sort_unstable_by_key(|&i| {
-                        let c = &copies[i];
-                        (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
-                    });
-                }
-                let mut i = 0;
-                while i < run.len() {
-                    let first = &copies[run[i]];
-                    let mut len = first.len;
-                    let to_raw = first.to.as_raw();
-                    let from_raw = first.from.as_raw();
-                    while i + 1 < run.len() {
-                        let next = &copies[run[i + 1]];
-                        if next.class as usize == first.class as usize
-                            && next.to.as_raw() == to_raw
-                            && next.from.as_raw() == from_raw
-                            && first.at + len == next.at
-                            && first.offset + len == next.offset
-                        {
-                            len += next.len;
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
-                    local[2 * first.class as usize] += 1;
-                    local[2 * first.class as usize + 1] += len;
-                    i += 1;
-                }
-            } else {
-                for &idx in run.iter() {
-                    let copy = &copies[idx];
-                    list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
-                    local[2 * copy.class as usize] += 1;
-                    local[2 * copy.class as usize + 1] += copy.len;
-                }
-            }
+        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+            runs.emit(k, info, opt, |i, len| {
+                let c = &copies[i];
+                // SAFETY: the list is open and the caller keeps both buffers alive.
+                // Emission joins only contiguous ranges in the same pair of buffers.
+                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                local[2 * c.class as usize] += 1;
+                local[2 * c.class as usize + 1] += len;
+            });
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        if opt && count > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -7520,11 +7703,11 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for (r_idx, run) in runs.iter_mut().enumerate() {
+                        for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
-                            emit_run(&list, run, &mut local);
+                            emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7547,7 +7730,7 @@ impl Host {
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
-        for run in &mut runs {
+        for r_idx in 0..count {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -7556,7 +7739,7 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, run, &mut local);
+                    emit_run(&list, r_idx, &mut local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -7576,8 +7759,10 @@ impl Host {
         }
     }
 
-    /// Signals `copy_fence` on `copy_queue` behind any unsignalled copies.
-    /// Called under the submission lock, as [`Host::copy_send`] is.
+    /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
+    /// work so [`Host::copy_queue`] can advance and signal concurrently with
+    /// CPU submission preparation. Called under the submission lock, as
+    /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
@@ -10304,6 +10489,10 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Signal the copy fence immediately after all copy uploads for this
+        // submission are sent so the copy queue completes and signals
+        // concurrently with sparse/card_before/Touch::of prep work.
+        self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -10455,7 +10644,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -10492,7 +10681,7 @@ impl Host {
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
                         if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing() { &runs[i..=i] } else { &runs[..] };
+                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
                                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10525,7 +10714,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if timing_on() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(1);
                 let mut timed = 0.0;
@@ -10545,7 +10734,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if timing_on() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -10899,7 +11088,7 @@ impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
-        if !timing() {
+        if !timing_on() {
             return None;
         }
         self.stamps
@@ -13269,6 +13458,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -13341,6 +13531,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -14114,6 +14305,57 @@ mod meter_tests {
             busy_text(None),
             "the card's busy share unknown (no card clock)"
         );
+    }
+
+    /// Set in the process [`a_debug_second_leaves_the_host_uncreated`]
+    /// starts again for itself.
+    const UNCREATED_CHILD: &str = "LARP_METER_TEST_UNCREATED_CHILD";
+
+    /// A logged second at debug level, with the card's times asked for,
+    /// creates no host device: its lines read the card's figures only from
+    /// a host something else made (#1424). The host is made once per
+    /// process, so the second is counted in a process of its own.
+    #[test]
+    fn a_debug_second_leaves_the_host_uncreated() {
+        if std::env::var_os(UNCREATED_CHILD).is_some() {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let capture = Lines(lines.clone(), tracing::Level::DEBUG);
+            let budget = tracing::subscriber::with_default(capture, || {
+                let hwnd = window();
+                let mut meter = Meter::new();
+                second(&mut meter, hwnd, 10, Duration::from_secs(5));
+                // The card's budget part of the host memory line, which a
+                // second writes only every 30 seconds, never at the first.
+                crate::cardmem::line(&crate::hostmem::now(), 0)
+            });
+            // The second was logged at debug level, with the card's times.
+            let lines = lines.lock().unwrap();
+            line(&lines, "indirect mesh dispatches: ");
+            line(&lines, "the card's time by what ran (LARP_CARD_TIMES), ");
+            assert!(budget.starts_with("; the card's budget: "), "{budget}");
+            assert!(
+                HOST.get().is_none(),
+                "the logged second created the host device"
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "host::meter_tests::a_debug_second_leaves_the_host_uncreated",
+                "--test-threads=1",
+            ])
+            .env(UNCREATED_CHILD, "1")
+            .env("LARP_CARD_TIMES", "1")
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
 
     /// The lines logged from the frame line on.
@@ -15100,6 +15342,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -15240,6 +15483,11 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &reported_heap, b);
+                    if let Some(heap) = &placed_heap {
+                        crate::residency::set_heap(&self.device, heap, crate::residency::Priority::Elevated);
+                    } else {
+                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                    }
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -15292,6 +15540,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -15344,6 +15593,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -15391,6 +15641,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -16041,6 +16292,136 @@ mod lazy_touch_and_submit_tests {
 #[cfg(test)]
 pub(crate) mod wait_test_support;
 
+#[cfg(test)]
+mod switch_tests {
+    /// Set in the process [`child`] starts, to what that process expects
+    /// the switches to read as: `on` or `off`.
+    const EXPECT: &str = "LARP_SWITCH_TEST_EXPECT";
+
+    /// The switches under test: read once per process, so each value is
+    /// tried in a process of its own.
+    const SWITCHES: [&str; 2] = ["LARP_D3D12_DRED", "LARP_NAME_OBJECTS"];
+
+    /// Starts this test binary again for this test, with every switch set to
+    /// `value`, and returns what it printed if it passed.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        command
+            .args([
+                "--exact",
+                "host::switch_tests::set_switches_read_by_their_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect);
+        for name in SWITCHES {
+            command.env(name, value);
+        }
+        let out = command.output().expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `=0`, `off`, `false`, `no` and an empty value leave the switches
+    /// off, as unset does, where they once turned them on for any value;
+    /// `=1` and `on` turn them on.
+    #[test]
+    fn set_switches_read_by_their_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => {
+                assert!(super::dred_on(), "LARP_D3D12_DRED");
+                assert!(super::names_on(), "LARP_NAME_OBJECTS");
+            }
+            Ok("off") => {
+                assert!(!super::dred_on(), "LARP_D3D12_DRED");
+                assert!(!super::names_on(), "LARP_NAME_OBJECTS");
+            }
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing_switch_tests {
+    /// Set in the process [`child`] starts, to what that process expects
+    /// `LARP_GPU_TIMING` to read as: `on` or `off`.
+    const EXPECT: &str = "LARP_SWITCH_TEST_EXPECT";
+
+    /// Starts this test binary again for this test, with `LARP_GPU_TIMING`
+    /// set to `value` (the switch is read once per process, so each value is
+    /// tried in a process of its own), and returns what it printed if it
+    /// did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "host::timing_switch_tests::timing_reads_its_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect)
+            .env("LARP_GPU_TIMING", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `LARP_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave
+    /// late submission on, as unset does, where they once turned it off in
+    /// every build; `1` and `on` turn it off.
+    #[test]
+    fn timing_reads_its_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => {
+                assert!(super::timing_on(), "timing_on");
+                assert!(!super::late(), "late");
+            }
+            Ok("off") => {
+                assert!(!super::timing_on(), "timing_on");
+                assert!(super::late(), "late");
+            }
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod initialized_host_tests {

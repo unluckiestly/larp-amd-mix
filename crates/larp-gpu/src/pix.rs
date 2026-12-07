@@ -37,9 +37,9 @@ fn installed() -> Option<PathBuf> {
         .max()
 }
 
-/// Loads the capture libraries if the switch is set; says which, or why not.
+/// Loads the capture libraries if the switch is on; says which, or why not.
 pub(crate) fn load() {
-    if std::env::var_os("LARP_PIX").is_none() {
+    if !larp_core::switch::on("LARP_PIX") {
         return;
     }
     let Some(folder) = installed() else {

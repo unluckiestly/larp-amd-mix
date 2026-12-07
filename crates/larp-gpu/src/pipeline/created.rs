@@ -46,8 +46,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::GraphicsState;
@@ -250,7 +248,11 @@ impl Disk {
             Err(error) => return Err(error),
         };
         let mut keys = HashSet::new();
-        let whole = visit_listed(&bytes, |record| { keys.insert(record.key()); });
+        let mut states = GraphicsStates::default();
+        let whole = visit_listed(&bytes, |record| {
+            keys.insert(record.key_cached(&mut states));
+        });
+        drop(states);
         drop(bytes);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
@@ -507,22 +509,107 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+pub(crate) fn list_bytes() -> Vec<u8> {
+    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()).unwrap_or_default()
+}
+
+/// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
+/// lowercase hex digits of `Shader::hash` without heap allocation.
+fn short_hash(full: blake3::Hash) -> u64 {
+    let bytes = full.as_bytes();
+    u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+}
+
+/// Lowercase 16-digit hex representation of a `u64` hash on the stack.
+fn hex_u64(v: u64) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, byte) in v.to_be_bytes().into_iter().enumerate() {
+        out[i * 2] = HEX[usize::from(byte >> 4)];
+        out[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    out
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
         visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            entries.insert(short_hash(full), (full, container, None));
         });
         Self(entries)
     }
 
-    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
-        let (full, bytes, held) = self.0.get_mut(short)?;
+    pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
+        let (full, bytes, held) = self.0.get_mut(&short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+    }
+
+    #[cfg(test)]
+    fn resolve_hex(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+        let key = u64::from_str_radix(short, 16).ok()?;
+        self.resolve(stage, key)
+    }
+}
+
+/// Deduplicates identical raw graphics-state subobject slices across the
+/// pipeline catalog into shared `Arc<GraphicsState>` instances paired with
+/// their startup-scoped `GraphicsState::describe()` text. Both decoding and
+/// formatting run once per distinct render state (~1.6k states across ~81k
+/// graphics pipelines), `Pending` objects share the immutable state in memory,
+/// and the temporary description strings are freed as soon as catalog loading
+/// finishes (so cold-start unshared `GraphicsState`s never retain ~4 KiB each).
+#[derive(Default)]
+pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, String)>);
+
+impl<'a> GraphicsStates<'a> {
+    pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &str) {
+        let (state, described) = self.0.entry(raw).or_insert_with(|| {
+            let built = decode_graphics_state(raw);
+            let desc = built.describe();
+            (Arc::new(built), desc)
+        });
+        (Arc::clone(state), described.as_str())
+    }
+}
+
+/// Inline storage for a listed recipe's `(stage, short_hash)` pairs: avoids
+/// heap allocation for all typical 1–4 stage pipelines while remaining
+/// lossless for arbitrary stage counts.
+#[derive(Clone)]
+pub(crate) struct ShaderList {
+    inline: [(&'static str, u64); 4],
+    len: usize,
+    overflow: Vec<(&'static str, u64)>,
+}
+
+impl ShaderList {
+    const fn new() -> Self {
+        Self { inline: [("", 0); 4], len: 0, overflow: Vec::new() }
+    }
+
+    fn push(&mut self, entry: (&'static str, u64)) {
+        if self.overflow.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = entry;
+            self.len += 1;
+        } else {
+            if self.overflow.is_empty() {
+                self.overflow.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.overflow.push(entry);
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(&'static str, u64)] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            self.overflow.as_slice()
+        }
     }
 }
 
@@ -561,79 +648,116 @@ fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
     listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
-/// One creation read back from the file.
-pub(crate) struct Listed {
-    /// Stage and container hash, as `Shader` has them.
-    pub(crate) shaders: Vec<(&'static str, String)>,
-    /// A stream's subobjects, type and data; `None` if it was no stream.
-    state: Option<Vec<(u32, Vec<u8>)>>,
+/// One creation read back from the file, borrowing its raw subobject bytes
+/// zero-copy from the catalog buffer.
+pub(crate) struct Listed<'a> {
+    /// Stage and container hash (first 8 bytes of BLAKE3 as big-endian `u64`).
+    shaders: ShaderList,
+    /// A stream's validated raw subobject bytes; `None` if it was no stream.
+    state: Option<&'a [u8]>,
 }
 
-impl Listed {
-    /// The graphics state the title's call made of these subobjects.
-    pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
-        let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
-                let Some((names, elements)) = input_layout(data) else { continue };
-                let layout =
-                    D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
-                let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
-                // SAFETY: the layout fits at +8 of the 24 bytes; the state
-                // copies the elements and their names (`names` and
-                // `elements` live until after the call).
-                unsafe {
-                    subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
-                }
-                drop(names);
-            } else {
-                // The type, then the data as the title had it at +4; the
-                // room of the largest subobject, so a short record reads
-                // zeros.
-                let mut subobject = [0u8; 4 + 336];
-                subobject[..4].copy_from_slice(&kind.to_le_bytes());
-                let len = data.len().min(336);
-                subobject[4..4 + len].copy_from_slice(&data[..len]);
-                // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
+impl<'a> Listed<'a> {
+    pub(crate) fn shaders(&self) -> &[(&'static str, u64)] {
+        self.shaders.as_slice()
+    }
+
+    /// The graphics state the title's call made of these subobjects,
+    /// deduplicated across identical raw subobject slices via `cache`, paired
+    /// with its preformatted `describe()` string (empty when there is no state).
+    pub(crate) fn graphics_cached<'c>(
+        &self,
+        cache: &'c mut GraphicsStates<'a>,
+    ) -> (Option<Arc<GraphicsState>>, &'c str) {
+        match self.state {
+            Some(raw) => {
+                let (state, described) = cache.get(raw);
+                (Some(state), described)
             }
+            None => (None, ""),
         }
-        Some(graphics)
     }
 
-    /// The key the title pipeline has across runs (`make::key_of`).
-    pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+    /// The graphics state decoded directly without deduplication.
+    #[cfg(test)]
+    fn graphics(&self) -> Option<Arc<GraphicsState>> {
+        self.state.map(|raw| Arc::new(decode_graphics_state(raw)))
+    }
+
+    /// The key the title pipeline has across runs (`make::key_of`), reusing
+    /// decoded graphics states and cached descriptions from `cache`.
+    pub(crate) fn key_cached(&self, cache: &mut GraphicsStates<'a>) -> String {
+        let (_, described) = self.graphics_cached(cache);
+        self.key_with(described)
+    }
+
+    #[cfg(test)]
+    fn key(&self) -> String {
+        let described = self.graphics().map(|g| g.describe());
+        self.key_with(described.as_deref().unwrap_or(""))
+    }
+
+    fn key_with(&self, described: &str) -> String {
+        let shaders = self.shaders();
+        let mut stack = [[0u8; 16]; 4];
+        let mut heap = Vec::new();
+        let hexes: &[[u8; 16]] = if shaders.len() <= stack.len() {
+            for (slot, &(_, h)) in stack.iter_mut().zip(shaders) {
+                *slot = hex_u64(h);
+            }
+            &stack[..shaders.len()]
+        } else {
+            heap.extend(shaders.iter().map(|&(_, h)| hex_u64(h)));
+            &heap
+        };
+        super::make::key_of_described(
+            shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
+                (stage, std::str::from_utf8(buf).expect("ASCII hex"))
+            }),
+            described,
+        )
     }
 }
 
-/// An input layout's names and elements from a record's data.
-fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<D3D12_INPUT_ELEMENT_DESC>)> {
+fn decode_graphics_state(raw: &[u8]) -> GraphicsState {
+    let mut graphics = GraphicsState::default();
+    let mut at = Reader(raw);
+    while !at.0.is_empty() {
+        let (Some(kind), Some(len)) = (at.u32(), at.u32()) else { break };
+        let Some(data) = at.bytes(len as usize) else { break };
+        if kind == INPUT_LAYOUT {
+            let Some((names, fields)) = input_layout(data) else { continue };
+            graphics.set_input_layout(names, fields);
+        } else {
+            // The type, then the data as the title had it at +4; the
+            // room of the largest subobject, so a short record reads
+            // zeros.
+            let mut subobject = [0u8; 4 + 336];
+            subobject[..4].copy_from_slice(&kind.to_le_bytes());
+            let copy_len = data.len().min(336);
+            subobject[4..4 + copy_len].copy_from_slice(&data[..copy_len]);
+            // SAFETY: a whole subobject of any type the state reads.
+            unsafe { graphics.read(kind, subobject.as_ptr()) };
+        }
+    }
+    graphics
+}
+
+/// An input layout's semantic names and raw element fields from a record's data.
+fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<[u32; 6]>)> {
     let mut at = Reader(data);
-    let count = at.u32()?;
-    let mut names = Vec::new();
-    let mut fields = Vec::new();
+    let count = at.u32()? as usize;
+    // Each element takes at least 28 bytes (4-byte name length + six u32 fields);
+    // bound the preallocation so a corrupt untrusted count cannot abort on OOM.
+    let cap = count.min(at.0.len() / 28);
+    let mut names = Vec::with_capacity(cap);
+    let mut fields = Vec::with_capacity(cap);
     for _ in 0..count {
         let len = at.u32()? as usize;
         names.push(CString::new(at.bytes(len)?).ok()?);
         fields.push([at.u32()?, at.u32()?, at.u32()?, at.u32()?, at.u32()?, at.u32()?]);
     }
-    let elements = names
-        .iter()
-        .zip(fields)
-        .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(name.as_ptr().cast()),
-            SemanticIndex: f[0],
-            Format: DXGI_FORMAT(f[1] as i32),
-            InputSlot: f[2],
-            AlignedByteOffset: f[3],
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
-            InstanceDataStepRate: f[5],
-        })
-        .collect();
-    Some((names, elements))
+    Some((names, fields))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -658,24 +782,24 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One record's body.
-fn listed(body: &[u8]) -> Option<Listed> {
+/// One record's body, validated in place without copying subobject payloads.
+fn listed(body: &[u8]) -> Option<Listed<'_>> {
     let mut at = Reader(body);
-    let mut shaders = Vec::new();
+    let mut shaders = ShaderList::new();
     for _ in 0..at.u8()? {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
-        shaders.push((stage, format!("{:016x}", at.u64()?)));
+        shaders.push((stage, at.u64()?));
     }
     let state = match at.u8()? {
         0 => None,
         _ => {
-            let mut state = Vec::new();
+            let raw = at.0;
             while !at.0.is_empty() {
-                let kind = at.u32()?;
+                let _kind = at.u32()?;
                 let len = at.u32()? as usize;
-                state.push((kind, at.bytes(len)?.to_vec()));
+                let _ = at.bytes(len)?;
             }
-            Some(state)
+            Some(raw)
         }
     };
     Some(Listed { shaders, state })
@@ -684,7 +808,7 @@ fn listed(body: &[u8]) -> Option<Listed> {
 /// Visits each valid recipe in file order, returning the append boundary.
 /// Process one at a time so the decoded graphics state of every earlier
 /// recipe does not accumulate while the pending pipelines are made.
-fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
+pub(crate) fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>)) -> u64 {
     if !bytes.starts_with(TAG) {
         return 0;
     }
@@ -700,17 +824,10 @@ fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
 }
 
 #[cfg(test)]
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
     let mut records = Vec::new();
     let whole = visit_listed(bytes, |record| records.push(record));
     (records, whole)
-}
-
-/// Visits every saved creation, or nothing without a catalog file.
-pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
-    if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
-        visit_listed(&bytes, visit);
-    }
 }
 
 #[cfg(test)]
@@ -747,40 +864,47 @@ mod tests {
     fn compare_catalog_peak() {
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
         let bytes = std::fs::read(dir.join(FILE)).unwrap();
-        let capacity = |record: &Listed| {
-            record.shaders.capacity() * std::mem::size_of::<(&str, String)>()
-                + record.shaders.iter().map(|(_, hash)| hash.capacity()).sum::<usize>()
-                + record.state.as_ref().map_or(0, |state| {
-                    state.capacity() * std::mem::size_of::<(u32, Vec<u8>)>()
-                        + state.iter().map(|(_, data)| data.capacity()).sum::<usize>()
-                })
-        };
-        let mut expected = None;
-        for visit in [false, true, true, false] {
+        fn run_mode<'a>(
+            bytes: &'a [u8],
+            mode: &str,
+            cached: bool,
+        ) -> (usize, u64, blake3::Hash, usize, usize, u128) {
+            let capacity = |record: &Listed<'a>| {
+                record.shaders.overflow.capacity() * std::mem::size_of::<(&str, u64)>()
+            };
             let start = std::time::Instant::now();
             let mut count = 0;
             let mut hash = blake3::Hasher::new();
             let mut largest = 0;
             let mut total = 0;
-            let mut consume = |record: &Listed| {
+            let mut states = GraphicsStates::default();
+            let mut consume = |record: &Listed<'a>| {
                 count += 1;
-                hash.update(record.key().as_bytes());
-                let bytes = capacity(record);
-                total += bytes;
-                largest = largest.max(bytes);
+                let key = if cached { record.key_cached(&mut states) } else { record.key() };
+                hash.update(key.as_bytes());
+                let cap = capacity(record);
+                total += cap;
+                largest = largest.max(cap);
             };
-            let (whole, slots) = if visit {
-                (visit_listed(&bytes, |record| consume(&record)), 1)
+            let (whole, slots) = if mode != "uncached_parse" {
+                (visit_listed(bytes, |record| consume(&record)), 1)
             } else {
-                let (records, whole) = parse(&bytes);
+                let (records, whole) = parse(bytes);
                 records.iter().for_each(consume);
                 (whole, records.capacity())
             };
-            let peak = slots * std::mem::size_of::<Listed>() + if visit { largest } else { total };
+            let peak = slots * std::mem::size_of::<Listed<'a>>() + if mode != "uncached_parse" { largest } else { total };
+            (count, whole, hash.finalize(), states.0.len(), peak, start.elapsed().as_millis())
+        }
+        let mut expected = None;
+        for (mode, cached) in [("uncached_visit", false), ("cached_visit", true), ("cached_visit", true), ("uncached_parse", false)] {
+            let (count, whole, digest, unique_states, peak, elapsed_ms) = run_mode(&bytes, mode, cached);
             assert!(count > 0);
-            let result = (count, whole, hash.finalize());
+            let result = (count, whole, digest);
             assert_eq!(*expected.get_or_insert(result), result);
-            println!("catalog visit={visit}: {count} recipes, {peak} recipe bytes live, {} ms", start.elapsed().as_millis());
+            println!(
+                "catalog {mode}: {count} recipes, {unique_states} unique states, {peak} recipe bytes live, {elapsed_ms} ms"
+            );
         }
     }
 
@@ -798,8 +922,9 @@ mod tests {
         assert_eq!(count, 1);
         let live = super::super::shader("pixel", data);
         let mut stored = ListedShaders::new(&file);
-        assert!(stored.resolve("pixel", "not in the file").is_none());
-        for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
+        assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
+        assert!(stored.resolve_hex("pixel", "not in the file").is_none());
+        for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
     }
 
     /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
@@ -921,11 +1046,235 @@ mod tests {
     }
 
     #[test]
+    fn short_hash_and_hex_u64_match_blake3_prefix() {
+        for input in [b"".as_slice(), b"a", b"shader container bytes", &[0xff; 64]] {
+            let full = blake3::hash(input);
+            let h = short_hash(full);
+            let buf = hex_u64(h);
+            assert_eq!(std::str::from_utf8(&buf).unwrap(), &full.to_hex()[..16]);
+        }
+        assert_eq!(std::str::from_utf8(&hex_u64(0)).unwrap(), "0000000000000000");
+        assert_eq!(std::str::from_utf8(&hex_u64(0x0001_0203_abcd_ef09)).unwrap(), "00010203abcdef09");
+        assert_eq!(std::str::from_utf8(&hex_u64(u64::MAX)).unwrap(), "ffffffffffffffff");
+    }
+
+    #[test]
+    fn shader_list_handles_inline_and_overflow_stages() {
+        let mut list = ShaderList::new();
+        assert!(list.as_slice().is_empty());
+        let items = [
+            ("vertex", 1),
+            ("pixel", 2),
+            ("domain", 3),
+            ("hull", 4),
+            ("geometry", 5),
+            ("mesh", 6),
+        ];
+        for (idx, &item) in items.iter().enumerate() {
+            list.push(item);
+            assert_eq!(list.as_slice(), &items[..=idx]);
+        }
+    }
+
+    #[test]
+    fn corrupt_input_layout_element_count_does_not_abort() {
+        // Untrusted input-layout record with count = u32::MAX and only 4 bytes of payload
+        // must fail cleanly inside `input_layout` and yield a default graphics state.
+        let mut body = vec![0u8, 1u8]; // 0 shaders, has graphics state
+        body.extend_from_slice(&INPUT_LAYOUT.to_le_bytes());
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut file = TAG.to_vec();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&body);
+
+        let mut seen = 0;
+        let whole = visit_listed(&file, |record| {
+            seen += 1;
+            let state = record.graphics().expect("has graphics state");
+            assert_eq!(state.describe(), GraphicsState::default().describe());
+        });
+        assert_eq!(seen, 1);
+        assert_eq!(whole, file.len() as u64);
+    }
+
+    #[test]
+    fn graphics_state_cache_shares_identical_states_and_matches_read_describe() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use windows::core::PCSTR;
+
+        let sem = CString::new("POSITION").unwrap();
+        // Use console-only DXGI_FORMAT(118), which `pc_format` remaps to 45,
+        // so removing `pc_format` from `set_input_layout` would fail this test.
+        let elem = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(sem.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT(118),
+            InputSlot: 1,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        };
+        let layout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &elem, NumElements: 1 };
+        let mut layout_sub = [0u64; 3];
+        layout_sub[0] = u64::from(INPUT_LAYOUT);
+        let mut mask_sub = [0u8; 8];
+        mask_sub[..4].copy_from_slice(&9u32.to_le_bytes());
+        mask_sub[4..8].copy_from_slice(&0x55aa_u32.to_le_bytes());
+
+        // Reference GraphicsState populated via GraphicsState::read (and mutating after describe).
+        let mut expected = GraphicsState::default();
+        let default_desc = expected.describe().to_owned();
+        unsafe {
+            layout_sub.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
+            assert!(expected.read(INPUT_LAYOUT, layout_sub.as_ptr().cast()));
+            assert!(expected.read(9, mask_sub.as_ptr()));
+        }
+        assert_ne!(expected.describe(), default_desc, "describe cache must invalidate on mutation");
+
+        // Record two recipes with the same graphics state bytes and one with a different mask.
+        let mut rec_a = Record::new(true);
+        let mut rec_b = Record::new(true);
+        let mut rec_c = Record::new(true);
+        let s1 = super::super::shader("vertex", b"vs-a");
+        let s2 = super::super::shader("pixel", b"ps-a");
+        let s3 = super::super::shader("pixel", b"ps-b");
+        rec_a.shader(&s1);
+        rec_a.shader(&s2);
+        rec_b.shader(&s1);
+        rec_b.shader(&s3);
+        rec_c.shader(&s1);
+        rec_c.shader(&s2);
+        let mut mask_sub_c = mask_sub;
+        mask_sub_c[4..8].copy_from_slice(&0x1234_u32.to_le_bytes());
+        unsafe {
+            for rec in [&mut rec_a, &mut rec_b] {
+                rec.subobject(INPUT_LAYOUT, layout_sub.as_ptr().cast(), 24);
+                rec.subobject(9, mask_sub.as_ptr(), 8);
+            }
+            rec_c.subobject(INPUT_LAYOUT, layout_sub.as_ptr().cast(), 24);
+            rec_c.subobject(9, mask_sub_c.as_ptr(), 8);
+        }
+
+        let mut file = TAG.to_vec();
+        for body in [rec_a.body(), rec_b.body(), rec_c.body()] {
+            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            file.extend_from_slice(&body);
+        }
+        let (recipes, whole) = parse(&file);
+        assert_eq!(whole, file.len() as u64);
+        assert_eq!(recipes.len(), 3);
+
+        let mut cache = GraphicsStates::default();
+        let g_a = recipes[0].graphics_cached(&mut cache).0.unwrap();
+        let g_b = recipes[1].graphics_cached(&mut cache).0.unwrap();
+        let g_c = recipes[2].graphics_cached(&mut cache).0.unwrap();
+        assert!(Arc::ptr_eq(&g_a, &g_b), "identical state slices should share one Arc<GraphicsState>");
+        assert!(!Arc::ptr_eq(&g_a, &g_c));
+        assert_eq!(g_a.describe(), expected.describe());
+        // Golden values captured on unmodified main (16a6aa1) for recipe `rec_a`
+        // (vertex "vs-a", pixel "ps-a", POSITION DXGI_FORMAT(118)->45, mask 0x55aa):
+        // any drift in key hashing or GraphicsState::describe() fails immediately.
+        const GOLDEN_KEY: &str = "4c62d289523e020bb8d6062ef4017d4b";
+        const GOLDEN_DESC: &str = concat!(
+            "D3D12_BLEND_DESC { AlphaToCoverageEnable: BOOL(0), IndependentBlendEnable: BOOL(0), RenderTarget: [",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }] } ",
+            "21930 ",
+            "D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE(3), CullMode: D3D12_CULL_MODE(3), FrontCounterClockwise: BOOL(0), DepthBias: 0, DepthBiasClamp: 0.0, SlopeScaledDepthBias: 0.0, DepthClipEnable: BOOL(1), MultisampleEnable: BOOL(0), AntialiasedLineEnable: BOOL(0), ForcedSampleCount: 0, ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE(0) } ",
+            "D3D12_DEPTH_STENCIL_DESC { DepthEnable: BOOL(1), DepthWriteMask: D3D12_DEPTH_WRITE_MASK(1), DepthFunc: D3D12_COMPARISON_FUNC(2), StencilEnable: BOOL(0), StencilReadMask: 255, StencilWriteMask: 255, FrontFace: D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: D3D12_STENCIL_OP(1), StencilDepthFailOp: D3D12_STENCIL_OP(1), StencilPassOp: D3D12_STENCIL_OP(1), StencilFunc: D3D12_COMPARISON_FUNC(8) }, BackFace: D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: D3D12_STENCIL_OP(1), StencilDepthFailOp: D3D12_STENCIL_OP(1), StencilPassOp: D3D12_STENCIL_OP(1), StencilFunc: D3D12_COMPARISON_FUNC(8) } } ",
+            "[\"\\\"POSITION\\\" 0 45 1 12 0 0\"] 0 0 ",
+            "D3D12_RT_FORMAT_ARRAY { RTFormats: [DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)], NumRenderTargets: 0 } ",
+            "0 DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }"
+        );
+        assert_eq!(g_a.describe(), GOLDEN_DESC);
+        assert_eq!(recipes[0].key_cached(&mut cache), GOLDEN_KEY);
+        for r in &recipes {
+            assert_eq!(r.key_cached(&mut cache), r.key());
+        }
+    }
+
+    #[test]
+    #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache; LARP_LIST_BENCH_MODE=parse_only|full"]
+    fn bench_listed_startup_separate_process() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        fn mem_mib() -> (f64, f64) {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let ok = unsafe {
+                K32GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    (&raw mut pmc).cast(),
+                    pmc.cb,
+                )
+            };
+            assert_ne!(ok, 0);
+            (pmc.PrivateUsage as f64 / (1024.0 * 1024.0), pmc.PeakWorkingSetSize as f64 / (1024.0 * 1024.0))
+        }
+
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let mode = std::env::var("LARP_LIST_BENCH_MODE").unwrap_or_else(|_| "full".to_owned());
+        let share_states = mode != "parse_only";
+        let io_start = Instant::now();
+        let shader_bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let list_bytes = std::fs::read(dir.join(FILE)).unwrap();
+        let io_ms = io_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (priv_before, ws_before) = mem_mib();
+        let began = Instant::now();
+        let mut stored = ListedShaders::new(&shader_bytes);
+        let mut states = GraphicsStates::default();
+        let mut shared: HashMap<String, Arc<super::super::make::Pending>> = HashMap::new();
+        let mut digest = blake3::Hasher::new();
+        let mut queued = 0usize;
+        visit_listed(&list_bytes, |listed| {
+            let shaders: Option<Vec<Arc<super::super::Shader>>> = listed
+                .shaders()
+                .iter()
+                .map(|&(stage, hash)| stored.resolve(stage, hash))
+                .collect();
+            let Some(shaders) = shaders else { return };
+            let p = if share_states {
+                let (graphics, described) = listed.graphics_cached(&mut states);
+                super::super::make::Pending::new_described(shaders, graphics, described)
+            } else {
+                super::super::make::Pending::new(shaders, listed.graphics())
+            };
+            let key = p.key().to_owned();
+            digest.update(key.as_bytes());
+            shared.entry(key).or_insert_with(|| Arc::new(p));
+            queued += 1;
+        });
+        let unique_states = states.0.len();
+        drop(states);
+        let cpu_ms = began.elapsed().as_secs_f64() * 1000.0;
+        let (priv_after, ws_after) = mem_mib();
+        println!(
+            "BENCH mode={mode} queued={queued} unique={} unique_states={unique_states} io_ms={io_ms:.1} cpu_ms={cpu_ms:.1} priv_before_mib={priv_before:.1} priv_after_mib={priv_after:.1} delta_priv_mib={:.1} peak_ws_before_mib={ws_before:.1} peak_ws_after_mib={ws_after:.1} digest={}",
+            shared.len(),
+            priv_after - priv_before,
+            &digest.finalize().to_hex()[..16]
+        );
+        std::hint::black_box(&shared);
+    }
+
+    #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {
         use std::time::Instant;
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
-        let recipes = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let list_bytes = std::fs::read(dir.join(FILE)).unwrap();
+        let recipes = parse(&list_bytes).0;
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let mut expected = None;
         for fast in [false, true, true, false] {
@@ -934,9 +1283,9 @@ mod tests {
             let mut used = 0;
             let mut fingerprint = blake3::Hasher::new();
             for r in &recipes {
-                for (stage, short) in &r.shaders {
+                for &(stage, short) in r.shaders() {
                     let s = if fast { stored.resolve(stage, short).unwrap() }
-                        else { super::super::shader(stage, stored.0.get(short).unwrap().1) };
+                        else { super::super::shader(stage, stored.0.get(&short).unwrap().1) };
                     fingerprint.update(s.stage.as_bytes());
                     fingerprint.update(s.hash.as_bytes());
                     used += 1;

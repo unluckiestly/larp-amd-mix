@@ -302,7 +302,7 @@ fn folder() -> Result<PathBuf, String> {
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+    first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
@@ -316,13 +316,22 @@ fn folder() -> Result<PathBuf, String> {
 /// layout), then the build tree's `target\shader-replace`, which `build.rs`
 /// writes: one level up from `target\<profile>\` (a plain `cargo build`,
 /// as the README builds) and two levels up from `target\<target>\<profile>\`
-/// (a build with `--target`).
+/// (a build with `--target`). `build.rs` writes only `target\shader-replace`,
+/// so the folder one level up is tried only when it is `target`: under
+/// `--target` it is `target\<target>`, and a stale `shader-replace` left
+/// there must not win over the real one.
 fn candidates(at: &Path) -> Vec<PathBuf> {
-    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
+    [Some(at), up, at.parent().and_then(Path::parent)]
         .into_iter()
         .flatten()
         .map(|d| d.join("shader-replace"))
         .collect()
+}
+
+/// The first of `looked` that is a folder.
+fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
+    looked.iter().find(|d| d.is_dir()).cloned()
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1198,9 +1207,24 @@ mod tests {
             ]
         );
         // `--target x86_64-pc-windows-msvc`: target\<target>\release\larp.exe,
-        // two levels up, as before.
+        // two levels up, as before, and not target\<target>\shader-replace,
+        // which the build never writes.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
-        assert_eq!(super::candidates(&explicit)[2], target.join("shader-replace"));
+        assert_eq!(super::candidates(&explicit), vec![explicit.join("shader-replace"), target.join("shader-replace")]);
+    }
+
+    #[test]
+    fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("larp-shader-replace-order-{}-{unique}", std::process::id()));
+        let triple = repo.join("target").join("x86_64-pc-windows-msvc");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
+        std::fs::create_dir_all(triple.join("release")).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        let found = super::first_folder(&super::candidates(&triple.join("release")));
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(found, Some(built));
     }
 
     #[test]

@@ -252,6 +252,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     if s.eq_ignore_ascii_case("off") {
         return Some([0, 0, 0]);
     }
+    if s.eq_ignore_ascii_case("blue") {
+        return Some(LIGHTBAR_DEFAULT);
+    }
     if s.eq_ignore_ascii_case("red") {
         return Some(title_presets::LIGHTBAR_RED);
     }
@@ -354,19 +357,61 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Live PS5-style trigger effect intensity (`0xFF` = not overridden live; falls
+/// back to `LARP_DS_TRIGGER_STRENGTH` env var, defaulting to `Strong`).
+static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0xFF);
+
+fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
+    static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
+        std::sync::LazyLock::new(|| {
+            let word = larp_core::switch::word(
+                "LARP_DS_TRIGGER_STRENGTH",
+                &["strong", "medium", "weak", "off"],
+            );
+            super::ps5_trigger::Intensity::parse(word)
+        });
+    *INTENSITY
+}
+
+pub(super) fn trigger_intensity() -> super::ps5_trigger::Intensity {
+    let raw = LIVE_TRIGGER_INTENSITY.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0xFF {
+        configured_trigger_intensity()
+    } else {
+        super::ps5_trigger::Intensity::from_raw(raw)
+    }
+}
+
+/// Updates the DualSense trigger effect intensity live from the F10 menu.
+pub(super) fn set_live_trigger_intensity(spec: &str) {
+    let intensity = super::ps5_trigger::Intensity::parse(Some(spec));
+    LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
+}
+
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
-/// `SetRumble` carries.
+/// `SetRumble` carries, scaled by the active [`trigger_intensity`].
 pub(super) fn triggers() -> Triggers {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
         return Triggers::default();
     }
+    // Debug sanity modes (`LARP_DS_TRIGGERS=2` test, `3` demo) bypass intensity
+    // scaling so hardware checks stay deterministic even when strength is Off.
     match trigger_setting() {
         TriggerSetting::Test => return test_effect(),
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+    let intensity = trigger_intensity();
+    if intensity == super::ps5_trigger::Intensity::Off {
+        return Triggers::default();
+    }
+    let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
+    Triggers {
+        left: super::ps5_trigger::scale_encoded(raw.left, intensity),
+        right: super::ps5_trigger::scale_encoded(raw.right, intensity),
+    }
 }
 
 /// Each trigger's effect: the title's own (from the hook) when it has one on
@@ -414,8 +459,10 @@ pub(super) fn set_levels(left: f32, right: f32) {
     };
 }
 
+/// `LARP_DS_TRIGGER_RUMBLE=wall`, as [`larp_core::switch::word`] reads it.
 fn parse_wall_mode(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("wall"))
+    let raw = raw.map(std::ffi::OsStr::new);
+    larp_core::switch::word_in("LARP_DS_TRIGGER_RUMBLE", raw, &["wall"]).is_some()
 }
 
 fn trigger_rumble_wall() -> bool {
@@ -468,13 +515,53 @@ const IMAGE_MAX: usize = 0xb06c200;
 /// own colour, or `LARP_DS_LIGHTBAR`'s.
 static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
 
-/// The light bar to show: `LARP_DS_LIGHTBAR` when set, else the title's.
-pub(super) fn lightbar() -> Option<[u8; 3]> {
-    configured_lightbar().or_else(|| {
-        *TITLE_LIGHTBAR
+/// Optional live override set from the F10 settings menu:
+/// - `None`: no menu override yet (follow `LARP_DS_LIGHTBAR` env, else title)
+/// - `Some(None)`: menu explicitly picked `dynamic` (follow title)
+/// - `Some(Some(rgb))`: menu picked a fixed color (or `off`)
+static LIVE_LIGHTBAR: std::sync::Mutex<Option<Option<[u8; 3]>>> = std::sync::Mutex::new(None);
+
+/// Updates the DualSense light bar live from the F10 settings menu (`None` or
+/// `"dynamic"` returns control to the title's live PS5 light bar effects).
+pub(super) fn set_live_lightbar(spec: Option<&str>) {
+    let parsed = spec.and_then(|s| {
+        let s = s.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("dynamic") {
+            None
+        } else {
+            parse_lightbar_color(s)
+        }
+    });
+    if parsed.is_none() {
+        let mut title = TITLE_LIGHTBAR
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if title.is_none() {
+            *title = Some(LIGHTBAR_DEFAULT);
+        }
+    }
+    *LIVE_LIGHTBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+}
+
+/// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
+/// else the title's live PS5 light bar colour.
+pub(super) fn lightbar() -> Option<[u8; 3]> {
+    let live = *LIVE_LIGHTBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match live {
+        Some(Some(rgb)) => Some(rgb),
+        Some(None) => *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        None => configured_lightbar().or_else(|| {
+            *TITLE_LIGHTBAR
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }),
+    }
 }
 
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
@@ -933,7 +1020,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1112,10 +1199,21 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
+    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+        out.clear();
+        out.extend(pads.iter().filter_map(|pad| Some((pad.id, pad.state?))));
+    }
+
     /// The open pads' latest states with their connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
     pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
+        let mut out = Vec::new();
+        pads_into(&mut out);
+        out
+    }
+
+    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
                 while !RELEASING.load(Ordering::Acquire) {
@@ -1125,10 +1223,8 @@ mod host {
             });
         });
         LazyLock::force(&STARTED);
-        lock()
-            .iter()
-            .filter_map(|pad| Some((pad.id, pad.state?)))
-            .collect()
+        let pads = lock();
+        fill_states(&pads, out)
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
@@ -1216,6 +1312,35 @@ mod host {
         });
         CONNECTED_NOW.store(true, Ordering::Release);
         sync_active_hooks();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fill_states_reuses_capacity_and_skips_silent_pads() {
+        let state = PadState {
+            buttons: 0x4,
+            ..Default::default()
+        };
+        let pad = |id, state| Pad {
+            id,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state,
+            rumble: (0, 0),
+            releasing: false,
+        };
+        let pads = [pad(1, Some(state)), pad(2, None)];
+        let mut out = Vec::with_capacity(2);
+        out.push((99, PadState::default()));
+        let pointer = out.as_ptr();
+        let capacity = out.capacity();
+
+        fill_states(&pads, &mut out);
+
+        assert_eq!(out, [(1, state)]);
+        assert_eq!(out.capacity(), capacity);
+        assert_eq!(out.as_ptr(), pointer);
     }
 
     /// Windows sizes each report buffer for its top-level HID collection.
@@ -2338,20 +2463,105 @@ mod tests {
     fn lightbar_color_parser_supports_off_and_named_presets() {
         assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));
         assert_eq!(parse_lightbar_color(" OFF "), Some([0, 0, 0]));
+        assert_eq!(parse_lightbar_color("blue"), Some(LIGHTBAR_DEFAULT));
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
     }
 
+    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn live_lightbar_override_updates_and_returns_to_dynamic() {
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *LIVE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *TITLE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        let _reset = Reset;
+
+        set_live_lightbar(Some("off"));
+        assert_eq!(lightbar(), Some([0, 0, 0]));
+        set_live_lightbar(Some("magenta"));
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_MAGENTA));
+        set_live_lightbar(Some("blue"));
+        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
+        set_live_lightbar(Some("dynamic"));
+        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(title_presets::LIGHTBAR_RED);
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_trigger_intensity_scales_and_releases_active_effects() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
+                RELEASING.store(false, Ordering::Release);
+                CONNECTED_NOW.store(false, Ordering::Release);
+                sync_active_hooks();
+                clear_effects();
+            }
+        }
+        let _reset = Reset;
+
+        CONNECTED_NOW.store(true, Ordering::Release);
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        *HOOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
+            left: [0; 11],
+            right: weapon,
+        };
+
+        set_live_trigger_intensity("strong");
+        assert_eq!(triggers().right[3], 7);
+        set_live_trigger_intensity("medium");
+        assert_eq!(triggers().right[3], 4);
+        set_live_trigger_intensity("weak");
+        assert_eq!(triggers().right[3], 2);
+        set_live_trigger_intensity("off");
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(
+            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
+            effect_off()
+        );
+        // Switching back to strong restores the original full-strength effect immediately.
+        set_live_trigger_intensity("strong");
+        assert_eq!(triggers().right, weapon);
+    }
+
     #[cfg(windows)]
     #[test]
     fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {
-        use std::sync::Mutex;
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
-        static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LIFECYCLE_LOCK
+        let _guard = STATE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 

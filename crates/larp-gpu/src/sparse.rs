@@ -233,7 +233,7 @@ fn tier(device: &ID3D12Device) -> i32 {
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && std::env::var_os("LARP_RT_WHOLE").is_some() {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && larp_core::switch::on("LARP_RT_WHOLE") {
         tracing::info!(
             tier,
             "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \

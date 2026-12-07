@@ -134,8 +134,8 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
     assert_eq!(recipes.len(), expected_shaders.len());
     for (recipe, shader) in recipes.iter().zip(expected_shaders) {
         assert_eq!(
-            recipe.shaders.as_slice(),
-            &[(shader.stage, shader.hash.clone())]
+            recipe.shaders(),
+            &[(shader.stage, u64::from_str_radix(&shader.hash, 16).unwrap())]
         );
     }
 }

@@ -211,12 +211,17 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
-    /// Needs an NVIDIA card: every listed sampler is accepted and has its
-    /// index as its place; one not listed gets a name of this run's own.
+    /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
+    /// list: every listed sampler is accepted and has its index as its place;
+    /// one not listed gets a name of this run's own. Skipped elsewhere.
     #[test]
-    #[ignore = "needs an NVIDIA card"]
+    #[ignore = "needs an NVIDIA card on native Windows"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
+        if crate::host::on_wine() || !nvidia(device) {
+            eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+            return;
+        }
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());

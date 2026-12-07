@@ -1584,7 +1584,7 @@ pub(crate) fn copy_into_block(
     // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
     // transitioned by `uses` via `own_use`.
     let bracket = if copy.rest().is_none() {
-        list.layout_now(&copy)
+        list.layout_of_now(&copy, subresource)
             .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
             .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
     } else {

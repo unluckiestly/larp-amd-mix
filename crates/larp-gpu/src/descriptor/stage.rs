@@ -491,6 +491,8 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
+    /// As [`Kept::is_texture`].
+    is_texture: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -909,6 +911,9 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// It views a texture (`super::host::is_texture_view`), found at its
+    /// making: a bind asks it of every entry it takes.
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -1431,6 +1436,15 @@ impl Taken {
         }
     }
 
+    /// Whether its view is of a texture (`super::host::is_texture_view`),
+    /// as found at its making: with no look at the title's resource.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => live_ref(*f).is_texture,
+        }
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -1630,7 +1644,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1710,7 +1724,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1950,9 +1964,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
+        is_texture,
         key,
         range,
         stamp,
@@ -2141,6 +2157,7 @@ impl Mine {
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
+            is_texture: super::host::is_texture_view(&view),
             view,
             slot,
             index: heap.base + slot,

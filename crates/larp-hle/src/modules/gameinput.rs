@@ -1513,6 +1513,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
+    haptics::set_rumble(low, high);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls

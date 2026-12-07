@@ -884,6 +884,22 @@ fn crc32(parts: &[&[u8]]) -> u32 {
     !crc
 }
 
+/// DualSense-specific output-report options controlling the lightbar, VCM
+/// audio-haptics mux, and firmware rumble emulation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DualSenseOutput {
+    /// Optional RGB lightbar colour to include in this output report.
+    pub lightbar: Option<[u8; 3]>,
+    /// When true, USB 4-channel WASAPI audio haptics owns the VCM actuators,
+    /// so HID rumble flags (`valid_flag0` 0x01/0x02, `valid_flag2` 0x04) must
+    /// stay cleared (setting them mutes USB channels 3–4).
+    pub audio_haptics_active: bool,
+    /// Use legacy pre-2.24 firmware rumble emulation (`LARP_DS_RUMBLE_V1=1`).
+    /// When false (default), uses Sony's firmware >= 2.24 improved rumble
+    /// (`COMPATIBLE_VIBRATION2`, `valid_flag2 |= 0x04`).
+    pub legacy_rumble_v1: bool,
+}
+
 /// The output report that sets the motors (`low` the left, heavy one;
 /// `high` the right, light one) and, on a DualSense, the adaptive-trigger
 /// effects in `triggers`. Over Bluetooth the report is 78 bytes ending in
@@ -900,9 +916,18 @@ pub(super) fn rumble_report(
     high: u16,
     triggers: Triggers,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
+    rumble_report_with_options(
+        pad,
+        bluetooth,
+        length,
+        low,
+        high,
+        triggers,
+        DualSenseOutput::default(),
+    )
 }
 
+#[cfg(any(windows, test))]
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -912,12 +937,33 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
+    rumble_report_with_options(
+        pad,
+        bluetooth,
+        length,
+        low,
+        high,
+        triggers,
+        DualSenseOutput {
+            lightbar,
+            ..Default::default()
+        },
+    )
+}
+
+pub(super) fn rumble_report_with_options(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    opts: DualSenseOutput,
+) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
-        48
-    } else {
-        32
-    };
+    // DualSense USB report 0x02 is 48 bytes so `valid_flag2` (byte 39) and
+    // lightbar fields (bytes 45..47) are always inside the packet.
+    let min_usb = if pad == Sony::DualSense { 48 } else { 32 };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
     let common = match (pad, bluetooth) {
@@ -941,20 +987,37 @@ pub(super) fn rumble_report_with_lightbar(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: motors, plus RGB light bar when set.
-    r[common] = match pad {
-        Sony::DualSense => 0x03,
-        Sony::DualShock4 => 0x01,
-    };
-    let motors = match pad {
-        Sony::DualSense => common + 2,
-        Sony::DualShock4 => common + 3,
-    };
-    r[motors] = high;
-    r[motors + 1] = low;
     match pad {
+        Sony::DualShock4 => {
+            r[common] = 0x01;
+            r[common + 3] = high;
+            r[common + 4] = low;
+            if let Some([red, green, blue]) = opts.lightbar
+                && r.len() > common + 7
+            {
+                // DS4_OUTPUT_VALID_FLAG0_LED (0x02): RGB at common+5..=common+7
+                // (USB bytes 6..=8, Bluetooth bytes 8..=10).
+                r[common] |= 0x02;
+                r[common + 5] = red;
+                r[common + 6] = green;
+                r[common + 7] = blue;
+            }
+        }
         Sony::DualSense => {
+            // Enable HID rumble emulation only when audio haptics does not own
+            // the VCM actuators and a motor level is non-zero. Leaving these
+            // flags cleared stops emulated rumble and restores USB ch 3-4 audio
+            // haptics without touching unrelated power_save_control bits.
+            if !opts.audio_haptics_active && (low > 0 || high > 0) {
+                r[common] |= 0x02; // DS_OUTPUT_VALID_FLAG0_HAPTICS_SELECT
+                if opts.legacy_rumble_v1 {
+                    r[common] |= 0x01; // DS_OUTPUT_VALID_FLAG0_COMPATIBLE_VIBRATION
+                } else {
+                    r[common + 38] |= 0x04; // DS_OUTPUT_VALID_FLAG2_COMPATIBLE_VIBRATION2 (fw >= 2.24)
+                }
+                r[common + 2] = high;
+                r[common + 3] = low;
+            }
             if triggers.right[0] != 0 {
                 r[common] |= 0x04;
                 r[common + 10..common + 21].copy_from_slice(&triggers.right);
@@ -963,7 +1026,7 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
-            if let Some([red, green, blue]) = lightbar
+            if let Some([red, green, blue]) = opts.lightbar
                 && r.len() > common + 46
             {
                 // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
@@ -973,18 +1036,6 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common + 44] = red;
                 r[common + 45] = green;
                 r[common + 46] = blue;
-            }
-        }
-        Sony::DualShock4 => {
-            if let Some([red, green, blue]) = lightbar
-                && r.len() > common + 7
-            {
-                // DS4_OUTPUT_VALID_FLAG0_LED (0x02): RGB at common+5..=common+7
-                // (USB bytes 6..=8, Bluetooth bytes 8..=10).
-                r[common] |= 0x02;
-                r[common + 5] = red;
-                r[common + 6] = green;
-                r[common + 7] = blue;
             }
         }
     }
@@ -997,15 +1048,16 @@ pub(super) fn rumble_report_with_lightbar(
 }
 
 /// Builds the shutdown output report sent when the game exits: stops both
-/// rumble motors, explicitly releases both DualSense adaptive triggers (`0x05`),
-/// and optionally restores the default light bar colour if the title changed it.
+/// rumble motors (restoring DualSense audio-haptics readiness), explicitly
+/// releases both DualSense adaptive triggers (`0x05`), and optionally restores
+/// the default light bar colour if the title changed it.
 pub(super) fn release_report(
     pad: Sony,
     bluetooth: bool,
     length: usize,
     reset_lightbar: bool,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(
+    rumble_report_with_options(
         pad,
         bluetooth,
         length,
@@ -1015,7 +1067,10 @@ pub(super) fn release_report(
             left: effect_off(),
             right: effect_off(),
         },
-        reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+        DualSenseOutput {
+            lightbar: reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+            ..Default::default()
+        },
     )
 }
 
@@ -1623,6 +1678,8 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut sent_audio_haptics = false;
+        let legacy_rumble_v1 = super::env_flag("LARP_DS_RUMBLE_V1");
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1634,25 +1691,37 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
+            let usb_haptics =
+                !bluetooth && kind == Sony::DualSense && super::super::haptics::is_streaming();
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let need_rumble = !usb_haptics && wanted != sent;
+            let need_mode_switch = usb_haptics != sent_audio_haptics;
+            if (need_rumble
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || need_mode_switch)
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
+                sent = if usb_haptics { (0, 0) } else { wanted };
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                sent_audio_haptics = usb_haptics;
+                let report = super::rumble_report_with_options(
                     kind,
                     bluetooth,
                     reports.output,
                     wanted.0,
                     wanted.1,
                     outgoing_triggers,
-                    lightbar,
+                    super::DualSenseOutput {
+                        lightbar,
+                        audio_haptics_active: usb_haptics,
+                        legacy_rumble_v1,
+                    },
                 );
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
@@ -2191,9 +2260,37 @@ mod tests {
 
     #[test]
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
-        let r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000, Triggers::default());
+        // DualSense default uses Sony firmware >= 2.24 improved rumble
+        // (valid_flag0 = 0x02 HAPTICS_SELECT, valid_flag2 = 0x04 COMPATIBLE_VIBRATION2)
+        // and always pads USB output reports to at least 48 bytes so valid_flag2 fits.
+        let r = rumble_report(
+            Sony::DualSense,
+            false,
+            32,
+            0xFF00,
+            0x8000,
+            Triggers::default(),
+        );
         assert_eq!(r.len(), 48);
-        assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
+        assert_eq!(&r[..5], &[0x02, 0x02, 0x00, 0x80, 0xFF]);
+        assert_eq!(r[1 + 38] & 0x04, 0x04);
+
+        // Legacy pre-2.24 v1 mode sets valid_flag0 = 0x03 and leaves valid_flag2 clear.
+        let r_v1 = rumble_report_with_options(
+            Sony::DualSense,
+            false,
+            48,
+            0xFF00,
+            0x8000,
+            Triggers::default(),
+            DualSenseOutput {
+                legacy_rumble_v1: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(&r_v1[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
+        assert_eq!(r_v1[1 + 38] & 0x04, 0x00);
+
         let r = rumble_report(Sony::DualShock4, false, 32, 0x1000, 0x2000, Triggers::default());
         assert_eq!(r.len(), 32);
         assert_eq!(&r[..6], &[0x05, 0x01, 0x00, 0x00, 0x20, 0x10]);
@@ -2209,7 +2306,8 @@ mod tests {
             }
         }
         let r = rumble_report(Sony::DualSense, true, 547, 0xFFFF, 0, Triggers::default());
-        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
+        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x02, 0x00, 0x00, 0xFF]);
+        assert_eq!(r[3 + 38] & 0x04, 0x04);
         let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0, Triggers::default());
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
     }
@@ -2220,15 +2318,19 @@ mod tests {
             right: [0x06, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
         };
+        // With zero rumble, valid_flag0 keeps bits 0/1 cleared so USB audio haptics
+        // are never silenced while updating adaptive triggers.
         let r = rumble_report(Sony::DualSense, false, 48, 0, 0, triggers);
-        assert_eq!(r[1], 0x03 | 0x04 | 0x08);
+        assert_eq!(r[1], 0x04 | 0x08);
+        assert_eq!(r[1 + 38] & 0x04, 0);
         assert_eq!(&r[11..22], &triggers.right);
         assert_eq!(&r[22..33], &triggers.left);
 
         // Bluetooth moves the shared part three bytes in, so the effects do
         // too.
         let r = rumble_report(Sony::DualSense, true, 547, 0, 0, triggers);
-        assert_eq!(r[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(r[3], 0x04 | 0x08);
+        assert_eq!(r[3 + 38] & 0x04, 0);
         assert_eq!(&r[13..24], &triggers.right);
         assert_eq!(&r[24..35], &triggers.left);
 
@@ -2236,6 +2338,38 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn audio_haptics_mode_keeps_hid_rumble_flags_clear_while_preserving_triggers_and_lightbar() {
+        let triggers = Triggers {
+            right: [0x21, 0xFF, 0x03, 0, 0, 0, 0, 0, 0, 0, 0],
+            left: [0u8; 11],
+        };
+        // Even with non-zero motor speeds passed in, audio_haptics_active keeps
+        // HID rumble flags (valid_flag0 0x01/0x02 and valid_flag2 0x04) cleared
+        // so DualSense USB ch 3-4 stay unmuted, while delivering triggers and
+        // lightbar and leaving power_save_control (valid_flag1 0x02) untouched.
+        let r = rumble_report_with_options(
+            Sony::DualSense,
+            false,
+            48,
+            0xFFFF,
+            0xFFFF,
+            triggers,
+            DualSenseOutput {
+                lightbar: Some([0x10, 0x20, 0x30]),
+                audio_haptics_active: true,
+                legacy_rumble_v1: false,
+            },
+        );
+        assert_eq!(r[0], 0x02);
+        assert_eq!(r[1], 0x04); // right trigger only — no 0x01 or 0x02
+        assert_eq!(r[2], 0x04); // lightbar only — no power_save_control bit
+        assert_eq!((r[3], r[4]), (0, 0)); // motors zeroed
+        assert_eq!(r[1 + 38], 0x02); // lightbar setup only — no 0x04 vibration v2
+        assert_eq!(&r[11..22], &triggers.right);
+        assert_eq!(&r[45..48], &[0x10, 0x20, 0x30]);
     }
 
     #[test]
@@ -2398,7 +2532,9 @@ mod tests {
     fn exit_release_report_releases_both_triggers_and_stops_motors() {
         let usb = release_report(Sony::DualSense, false, 48, false);
         assert_eq!(usb[0], 0x02);
-        assert_eq!(usb[1], 0x03 | 0x04 | 0x08);
+        // Rumble bits (0x01/0x02) cleared to stop motors and keep USB audio haptics enabled.
+        assert_eq!(usb[1], 0x04 | 0x08);
+        assert_eq!(usb[1 + 38] & 0x04, 0);
         assert_eq!(usb[2] & 0x04, 0); // lightbar untouched
         assert_eq!((usb[3], usb[4]), (0, 0)); // motors off
         assert_eq!(&usb[11..22], &effect_off()); // R2 off (0x05)
@@ -2406,7 +2542,8 @@ mod tests {
 
         let bt = release_report(Sony::DualSense, true, 547, true);
         assert_eq!(bt[0], 0x31);
-        assert_eq!(bt[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(bt[3], 0x04 | 0x08);
+        assert_eq!(bt[3 + 38] & 0x04, 0);
         assert_eq!(bt[4] & 0x04, 0x04); // lightbar reset requested
         assert_eq!((bt[5], bt[6]), (0, 0));
         assert_eq!(&bt[13..24], &effect_off());

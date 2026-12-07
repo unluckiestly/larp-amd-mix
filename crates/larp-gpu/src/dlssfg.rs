@@ -1037,8 +1037,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
     let mut pool = held(&COPIES);
     let format_changed = pool.pairs.first().is_some_and(|pair| pair.copies.made_for != made_for);
     let present = STREAMLINE_PRESENT.load(Relaxed);
-    let free: Vec<bool> = pool.pairs.iter_mut().map(|pair| pair.free(present)).collect();
-    let choice = copy_choice(format_changed, &free, single);
+    // On the stack: this runs every dispatch, and the pool never grows past
+    // its cap.
+    let mut free = [false; INPUT_COPY_PAIRS];
+    for (slot, pair) in free.iter_mut().zip(pool.pairs.iter_mut()) {
+        *slot = pair.free(present);
+    }
+    let pairs = pool.pairs.len().min(INPUT_COPY_PAIRS);
+    let choice = copy_choice(format_changed, &free[..pairs], single);
     if choice == CopyChoice::Reset {
         pool.pairs.clear();
     }

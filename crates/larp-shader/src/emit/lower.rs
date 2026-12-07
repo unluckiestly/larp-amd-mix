@@ -9796,12 +9796,18 @@ impl<'a> Lower<'a> {
         // (a group of one console wave: in a group of several the waves would decide the
         // branch each on its own, and a group barrier in its region would wait for waves that
         // never enter it, as [`super::widen`] says)
+        // Not on an AMD host: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what the
+        // widening makes of such a program (an access violation while the pipeline is made,
+        // RX 9070 XT, compute program c1eee35dbc50a9ef; larp-amd #348), where the same program
+        // with the handle non-uniform compiles. The handle is each lane's own there, as on
+        // the other hosts' paths that do not widen.
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);

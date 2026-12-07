@@ -231,12 +231,17 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // First thing on the execute path, before anything that can load a
+            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
+            // pulls in a `winmm.dll` proxy beside larp.exe as its own
+            // dependency. A proxy or mod reads the process' name once, in its
+            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
+            // be in place by then, or a patch gated on that name stays off.
+            let host = execute.then(host_name::apply);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-            if execute {
-                // Before anything that can pull a mod in (see `host_name::apply`).
-                let host = host_name::apply();
+            if let Some(host) = host {
                 advisor::check();
                 mods::load_all(host);
             }

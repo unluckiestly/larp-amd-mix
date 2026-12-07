@@ -1013,7 +1013,13 @@ fn emit_forms(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            let initial_needs = lower::take_needs();
+            let initial_wide = if initial_needs.is_empty() {
+                Vec::new()
+            } else {
+                lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
+            };
+            let again = widen_with(c, native, p, false, initial_wide);
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
@@ -1076,6 +1082,16 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with(c, native, p, per_lane_resources, Vec::new())
+}
+
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    initial_wide: Vec<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -1086,7 +1102,7 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)

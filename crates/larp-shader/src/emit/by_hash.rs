@@ -584,3 +584,40 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// twice only the first entry would be read, and a list that names one twice holds a copy
+    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 12] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+}

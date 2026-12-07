@@ -586,26 +586,48 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
-    let mut done = 0;
-    while done < total {
-        let want = (total - done).min(CHUNK);
-        let n = read(beside.as_mut_ptr(), 1, want, stream);
-        if n > 0 {
-            // Opened before the copy; the consumers are told once the bytes
-            // are in.
-            larp_gpu::kernel_write_begins(buffer as usize + done, n);
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-            larp_gpu::kernel_wrote(buffer as usize + done, n);
-            done += n;
-        }
-        if n < want {
-            break;
-        }
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    done / size
+    let cap = total.min(CHUNK);
+    let read_into = |beside: &mut Vec<u8>| {
+        if beside.len() < cap {
+            if beside.capacity() < cap {
+                let extra = cap - beside.len();
+                beside.reserve_exact(extra);
+            }
+            beside.resize(cap, 0);
+        }
+        let mut done = 0;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read(beside.as_mut_ptr(), 1, want, stream);
+            if n > 0 {
+                // Opened before the copy; the consumers are told once the bytes
+                // are in.
+                larp_gpu::kernel_write_begins(buffer as usize + done, n);
+                // SAFETY: the caller's buffer holds `size * count` bytes, and
+                // `done + n` is at most that.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+                larp_gpu::kernel_wrote(buffer as usize + done, n);
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        if beside.capacity() > CHUNK {
+            beside.clear();
+            beside.shrink_to(CHUNK);
+        }
+        done / size
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut beside) => read_into(&mut beside),
+            Err(_) => read_into(&mut vec![0u8; cap]),
+        })
+        .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {

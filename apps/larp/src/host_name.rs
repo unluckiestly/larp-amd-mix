@@ -81,9 +81,9 @@ impl Guard {
 /// Shows the main module as `LARP_HOST_NAME` when that is set and usable.
 ///
 /// Call this before anything that can load a mod: a library loaded early (the
-/// NVIDIA API in `advisor::check`, for one) can pull in a `winmm.dll` proxy
-/// beside `larp.exe` as its own dependency, and the proxy reads the host's
-/// name once, when it loads.
+/// NVIDIA API, queried by `run::menu_choices` and `advisor::check`, for one)
+/// can pull in a `winmm.dll` proxy beside `larp.exe` as its own dependency,
+/// and the proxy reads the host's name once, when it loads.
 pub fn apply() -> Guard {
     let Some(name) = configured() else {
         return Guard {

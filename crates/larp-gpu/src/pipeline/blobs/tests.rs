@@ -313,3 +313,30 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+/// The only user of [`in_play`] among the tests, so no other test writes
+/// these counters.
+#[test]
+fn in_play_splits_creations_from_their_blob_and_compiled() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let driver = Driver::default();
+    let (before_from_blob, before_compiled) = in_play_counts();
+
+    // No entry yet: compiled without one, its blob kept for the next.
+    in_play(|| driver.request(&store, BLOB_A, false));
+    // The kept blob: created from it.
+    in_play(|| driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
+
+    let (from_blob, compiled) = in_play_counts();
+    assert_eq!(compiled.n, before_compiled.n + 1);
+    assert_eq!(from_blob.n, before_from_blob.n + 1);
+    assert!(compiled.total_ms >= before_compiled.total_ms);
+    assert!(from_blob.total_ms >= before_from_blob.total_ms);
+
+    // Outside `in_play` a creation is not counted.
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert_eq!(in_play_counts(), (from_blob, compiled));
+}

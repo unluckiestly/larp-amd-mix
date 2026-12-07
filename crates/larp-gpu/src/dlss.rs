@@ -264,12 +264,6 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
-/// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
-/// ready to answer instead of the title's built-in temporal upscaler.
-pub fn external_active() -> bool {
-    NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
-}
-
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

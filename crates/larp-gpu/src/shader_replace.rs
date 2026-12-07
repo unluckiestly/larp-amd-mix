@@ -132,6 +132,19 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A compact key for the replacement filename's 16 hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hash, 16).ok().map(Self)
+    }
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -154,7 +167,8 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
+    OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -165,7 +179,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -202,7 +216,8 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let hash = ReplacementHash::parse(hash)?;
+    files().get(&(hash, stage))
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -237,7 +252,7 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| read(&dir))
+            folder().and_then(|dir| read(&dir).map(compact))
         })
         .as_ref()
         .map(|_| ())
@@ -252,7 +267,7 @@ fn switched_off() -> bool {
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -391,6 +406,19 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
     }
 }
 
+fn compact(
+    files: HashMap<(String, &'static str), File>,
+) -> HashMap<(ReplacementHash, &'static str), File> {
+    files
+        .into_iter()
+        .map(|((hash, stage), file)| {
+            let hash =
+                ReplacementHash::parse(&hash).expect("key() validated the replacement hash");
+            ((hash, stage), file)
+        })
+        .collect()
+}
+
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
@@ -419,7 +447,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
 fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .filter(|(hash, _)| ReplacementHash::parse(hash).is_some())
         .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
 }
 
@@ -858,8 +886,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
+        let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
+        if !heap.contains(&hash) {
+            heap.push(hash);
         }
     }
     tracing::info!(
@@ -1012,7 +1041,11 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    ReplacementHash::parse(hash).is_some_and(|hash| {
+        HEAP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hash)
+    })
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1040,6 +1073,24 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
+        assert_eq!(
+            std::mem::size_of::<super::ReplacementHash>(),
+            std::mem::size_of::<u64>()
+        );
+        let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
+        assert_eq!(hash.0, 0x191ecaed66eea3b1);
+
+        assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
+        let (parsed, stage, _) = super::key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
+        assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
+        assert_eq!(stage, "compute");
+        assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
+    }
 
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {

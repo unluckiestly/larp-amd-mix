@@ -5,6 +5,8 @@ on:
     branches: [main, amd-test, linux-test]
   pull_request:
     branches: [main, amd-test, linux-test]
+  merge_group:
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -38,6 +40,25 @@ jobs:
             echo "All linux/ scripts passed LF and bash -n checks."
           fi
 
+      - name: Validate locales JSON files
+        run: |
+          if [ -d locales ]; then
+            python3 -c "
+          import glob, json, sys
+          ok = True
+          for p in sorted(glob.glob('locales/*.json')):
+              try:
+                  with open(p, 'r', encoding='utf-8') as f:
+                      json.load(f)
+              except Exception as e:
+                  print(f'::error file={p}::Invalid JSON: {e}')
+                  ok = False
+          if not ok:
+              sys.exit(1)
+          print('All locales/*.json files are valid JSON.')
+          "
+          fi
+
       - name: Block committed binaries and archives in PRs
         if: github.event_name == 'pull_request'
         run: |
@@ -59,27 +80,53 @@ jobs:
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "Docs/locales-only PR detected — skipping full Rust release build."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install stable Rust toolchain
+        if: steps.filter.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
+        if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace unit tests
+        if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --workspace
 
       - name: Verify PR #376 Windows PSO blob scoping test
+        if: steps.filter.outputs.code_changed == 'true'
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
+        if: steps.filter.outputs.code_changed == 'true'
         run: cargo check --workspace --features diagnostics
 
       - name: Build release binary
+        if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --release -p larp
 
       - name: Upload PR test binary (7-day artifact)
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}

@@ -260,11 +260,17 @@ impl InstSet {
     }
 
     fn remove(&mut self, hash: u64, i: u32) {
+        if self.slots.is_empty() {
+            return;
+        }
         let mask = self.slots.len() - 1;
         let mut idx = (hash as usize) & mask;
         loop {
             let cur = self.slots[idx].1;
             debug_assert_ne!(cur, EMPTY_SLOT, "InstSet::remove of absent entry");
+            if cur == EMPTY_SLOT {
+                return;
+            }
             if cur == i {
                 break;
             }

@@ -196,11 +196,19 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspActivate`; deactivated once.
-    let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    let dsp = unsafe { &*(*stream).dsp };
+    // A second deactivation of the same stream must not take a slot the stream
+    // no longer holds: the counter is already 0, and decrementing it would wrap
+    // and let the connection activate more streams than `max_streams`.
+    let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
+    if *active == 0 {
+        return E_INVALIDARG;
+    }
+    *active -= 1;
+    drop(active);
+    // SAFETY: made by `XDspActivate`; deactivated once, and its slot was taken.
+    drop(unsafe { Box::from_raw(stream) });
     S_OK
 }
 
@@ -399,6 +407,65 @@ mod tests {
         }
 
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// Connects one DSP that allows a single stream and activates one
+    /// convolution stream on it.
+    #[cfg(test)]
+    fn connect_and_activate() -> (*mut Dsp, *mut Stream) {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                1,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+        (dsp, stream)
+    }
+
+    #[test]
+    fn single_deactivate_returns_slot_to_pool() {
+        let (dsp, stream) = connect_and_activate();
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // The slot is back in the pool: a later activation on the same DSP
+        // still succeeds.
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut second = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut second), S_OK);
+
+        assert_eq!(XDspDeactivate(second), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn second_deactivate_does_not_underflow_active_counter() {
+        let (dsp, stream) = connect_and_activate();
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDeactivate(stream), E_INVALIDARG);
+
+        // The counter is still 0, so the single slot is free.
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut fresh = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut fresh), S_OK);
+
+        assert_eq!(XDspDeactivate(fresh), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

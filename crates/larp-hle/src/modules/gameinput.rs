@@ -284,6 +284,12 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// Whether keyboard/mouse drives now (no pad press in the last 300 ms in
+/// `auto`, always in `mnk`): the window thread's read of who owns input.
+pub(crate) fn keyboard_driving() -> bool {
+    maps_keys()
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {

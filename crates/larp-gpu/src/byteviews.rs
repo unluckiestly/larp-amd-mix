@@ -115,6 +115,53 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Byte offset just past the last element of a buffer view, saturating on overflow.
+fn element_view_end(first: u64, count: u32, element: u64) -> u64 {
+    first
+        .saturating_add(u64::from(count))
+        .saturating_mul(element)
+}
+
+/// A sanitized null buffer SRV description (`FirstElement = 0`, `NumElements = 1`,
+/// `ViewDimension = D3D12_SRV_DIMENSION_BUFFER`) preserving `Format`,
+/// `Shader4ComponentMapping`, `StructureByteStride`, and `Flags` (matching `descriptor/host.rs`).
+fn null_buffer_srv_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: desc.Shader4ComponentMapping,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: 1,
+                StructureByteStride: view.StructureByteStride,
+                Flags: view.Flags,
+            },
+        },
+    }
+}
+
+/// Builds a byte-offset buffer SRV description, returning `None` if `FirstElement * element`,
+/// `NumElements * element`, or `offset + size` overflows `u64`.
+fn byte_offset_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> Option<Desc> {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let offset = view.FirstElement.checked_mul(element)?;
+    let size = u64::from(view.NumElements).checked_mul(element)?;
+    offset.checked_add(size)?;
+    Some(Desc {
+        format: desc.Format,
+        dimension: BYTE_OFFSET,
+        mapping: desc.Shader4ComponentMapping,
+        offset,
+        size,
+        stride: view.StructureByteStride,
+        flags: view.Flags,
+    })
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -136,7 +183,7 @@ pub(crate) fn srv(
         // (From iceboerg00/larp-amd 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
-        let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
+        let end = element_view_end(view.FirstElement, view.NumElements, element);
         if element > 0 && end > LIMIT && !crate::host::on_wine() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -148,8 +195,9 @@ pub(crate) fn srv(
                     "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
                 );
             });
+            let null_desc = null_buffer_srv_desc(desc);
             // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_desc), at) };
             crate::shows::wrote(at, None, "as a null buffer view");
             return;
         }
@@ -158,16 +206,23 @@ pub(crate) fn srv(
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return;
     };
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
-    let by_bytes = Desc {
-        format: desc.Format,
-        dimension: BYTE_OFFSET,
-        mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
-        stride: view.StructureByteStride,
-        flags: view.Flags,
+    let Some(by_bytes) = byte_offset_desc(desc, element) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                first = view.FirstElement,
+                count = view.NumElements,
+                element,
+                "buffer view by byte offset: byte range overflows u64, made null (said once)"
+            );
+        });
+        let null_desc = null_buffer_srv_desc(desc);
+        // SAFETY: a null view of the same kind into a slot of a heap of ours.
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_desc), at) };
+        crate::shows::wrote(at, None, "as a null buffer view");
+        return;
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
@@ -187,5 +242,167 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    };
+
+    fn make_buffer_srv_desc(
+        format: DXGI_FORMAT,
+        mapping: u32,
+        first: u64,
+        count: u32,
+        stride: u32,
+        flags: D3D12_BUFFER_SRV_FLAGS,
+    ) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: mapping,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: stride,
+                    Flags: flags,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn element_view_end_respects_limit_boundary() {
+        assert_eq!(element_view_end(0, 0x3FFF_FFF0, 4), LIMIT);
+        assert_eq!(element_view_end(0, 0x3FFF_FFF1, 4), 0xFFFF_FFC4);
+        assert!(element_view_end(0, 0x3FFF_FFF1, 4) > LIMIT);
+        assert_eq!(element_view_end(0x3FFF_FFF0, 1, 4), 0xFFFF_FFC4);
+        assert!(element_view_end(0x3FFF_FFF0, 1, 4) > LIMIT);
+        assert_eq!(element_view_end(0x0FFF_FFFC, 0, 16), LIMIT);
+        assert_eq!(element_view_end(0x0FFF_FFFC, 1, 16), 0xFFFF_FFD0);
+        assert!(element_view_end(0x0FFF_FFFC, 1, 16) > LIMIT);
+        assert_eq!(element_view_end(100, 50, 0), 0);
+    }
+
+    #[test]
+    fn element_view_end_saturates_instead_of_wrapping() {
+        let end = element_view_end(u64::MAX - 2, 4, 4);
+        assert_eq!(end, u64::MAX);
+        assert!(end > LIMIT);
+
+        let mul_overflow = element_view_end(u64::MAX / 2, 0, 4);
+        assert_eq!(mul_overflow, u64::MAX);
+        assert!(mul_overflow > LIMIT);
+    }
+
+    #[test]
+    fn null_buffer_srv_desc_sanitizes_range_and_preserves_kind() {
+        let cases = [
+            make_buffer_srv_desc(
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                0x4000_0000,
+                1024,
+                0,
+                D3D12_BUFFER_SRV_FLAG_RAW,
+            ),
+            make_buffer_srv_desc(
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                0x0053,
+                0x1000_0000,
+                512,
+                0,
+                D3D12_BUFFER_SRV_FLAG_NONE,
+            ),
+            make_buffer_srv_desc(
+                DXGI_FORMAT_UNKNOWN,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                0x0400_0000,
+                256,
+                64,
+                D3D12_BUFFER_SRV_FLAG_NONE,
+            ),
+        ];
+
+        for orig in cases {
+            let orig_view = unsafe { orig.Anonymous.Buffer };
+            let null = null_buffer_srv_desc(&orig);
+            let null_view = unsafe { null.Anonymous.Buffer };
+            assert_eq!(null.Format, orig.Format);
+            assert_eq!(null.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+            assert_eq!(null.Shader4ComponentMapping, orig.Shader4ComponentMapping);
+            assert_eq!(null_view.FirstElement, 0);
+            assert_eq!(null_view.NumElements, 1);
+            assert_eq!(null_view.StructureByteStride, orig_view.StructureByteStride);
+            assert_eq!(null_view.Flags, orig_view.Flags);
+        }
+
+        let mut non_buffer = make_buffer_srv_desc(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0x4000_0000,
+            64,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        non_buffer.ViewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
+        assert_eq!(
+            null_buffer_srv_desc(&non_buffer).ViewDimension,
+            D3D12_SRV_DIMENSION_BUFFER
+        );
+    }
+
+    #[test]
+    fn byte_offset_desc_checks_overflow() {
+        let normal = make_buffer_srv_desc(
+            DXGI_FORMAT_UNKNOWN,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            10,
+            20,
+            64,
+            D3D12_BUFFER_SRV_FLAG_NONE,
+        );
+        let built = byte_offset_desc(&normal, 64).expect("normal byte offset fits in u64");
+        assert_eq!(built.format, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(built.dimension, BYTE_OFFSET);
+        assert_eq!(built.mapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(built.offset, 640);
+        assert_eq!(built.size, 1280);
+        assert_eq!(built.stride, 64);
+        assert_eq!(built.flags, D3D12_BUFFER_SRV_FLAG_NONE);
+
+        let first_overflow = make_buffer_srv_desc(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u64::MAX / 4 + 1,
+            1,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        assert!(byte_offset_desc(&first_overflow, 4).is_none());
+
+        let count_overflow = make_buffer_srv_desc(
+            DXGI_FORMAT_UNKNOWN,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0,
+            2,
+            0,
+            D3D12_BUFFER_SRV_FLAG_NONE,
+        );
+        assert!(byte_offset_desc(&count_overflow, u64::MAX / 2 + 1).is_none());
+
+        let range_overflow = make_buffer_srv_desc(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u64::MAX / 4,
+            2,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        assert!(byte_offset_desc(&range_overflow, 4).is_none());
     }
 }

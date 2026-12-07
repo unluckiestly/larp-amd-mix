@@ -2191,9 +2191,8 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
-    /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
-    /// object this is the copy of.
-    #[cfg(feature = "diagnostics")]
+    /// The buffer object this is the copy of (the heap pass's batch,
+    /// `crate::host::OwnedBatch`; the bind path's repeat check).
     pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
         self.uploaded.as_ref()
     }

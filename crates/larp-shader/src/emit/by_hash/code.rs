@@ -750,5 +750,36 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // The shadow-mask atlas of the ray-traced local shadows' constant-cost path (issue #2806):
+    // 8x8 tiles of bytes that the tiled lighting (TL_PS_*, e.g. 1cd9bc634417a981) reads as a
+    // plain visibility, byte / 255 (or two 4-bit ones), and that the passes of that path write
+    // as `min(class, 3) << 6 | round(63 sqrt(v))` and read back the same way. A fully shadowed
+    // pixel (class 3, value 0: 0xC0) is then lit at 192/255, so in tiles with an atlas block the
+    // shadow is lost and only the tiles whose table entry is 0 stay dark: the 16x16 screen-pixel
+    // blocks around local lights at `rt_local_shadows` medium and above. The layer's layout is
+    // `round(63 sqrt(v)) << 2 | min(class, 3)`, which the lighting reads to within 3/255 of
+    // sqrt(v), and every writer and reader of the atlas takes it: the seven replacements of the
+    // path (shaders/replace: 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
+    // 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621, c07823591d4c66c0) and the one
+    // translated program below. Found by the instructions the layout is made of, in every
+    // compute program the title built in a run at that setting: the store
+    // `v_fma_f32 x, 63.0, sqrt, 0.5` / `v_min_u32 c, 3, k` / `v_lshl_or_b32 d, c, 6, x` (those
+    // eight programs and no other) and the read `v_and_b32 v, 63, b` / `v_bfe_u32 b, b, 6, 2`
+    // (the seven replaced ones).
+    //
+    // e6ac855a4cddb16d, CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard: its one store of the
+    // atlas (it reads none), `v_lshl_or_b32 v6, v7, 6, v6` (class v7, value v6) here
+    // `v6, v6, 2, v7`.
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6f94,
+        to: 0x6f9c,
+        every_host: true,
+        words: &[
+            0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
+            0x041D_0506,
+        ],
+    },
 ]
 }

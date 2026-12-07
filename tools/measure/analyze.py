@@ -93,10 +93,10 @@ def _finite_int(value) -> int | None:
 
 def read_text(path: Path) -> str:
     data = path.read_bytes()
-    if data.startswith(b"\xff\xfe"):
-        return data.decode("utf-16-le", errors="replace")
-    if data.startswith(b"\xfe\xff"):
-        return data.decode("utf-16-be", errors="replace")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        # "utf-16" takes the byte order from the mark and drops it; "utf-16-le" and "-be" keep it as U+FEFF,
+        # which json.loads refuses.
+        return data.decode("utf-16", errors="replace")
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig", errors="replace")
     try:
@@ -427,8 +427,8 @@ def compute_metrics(summary: dict, intervals: list[float]) -> dict:
         for threshold, key in ((250, "frames_over_250ms"), (500, "frames_over_500ms"), (1000, "frames_over_1000ms")):
             if metrics[key] is None:
                 metrics[key] = sum(1 for value in ordered if value > threshold)
-        if metrics["fps"] is None and metrics["median_ms"] and metrics["median_ms"] > 0:
-            metrics["fps"] = round(1000.0 / metrics["median_ms"], 2)
+        if metrics["fps"] is None:
+            metrics["fps"] = round(1000.0 * len(intervals) / sum(intervals), 2)
     return metrics
 
 

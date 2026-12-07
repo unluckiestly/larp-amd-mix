@@ -206,6 +206,10 @@ impl OnList {
     pub(crate) fn has_work(&self) -> bool {
         self.open() || self.touched.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
+    pub(crate) fn mark_touched_for_test(&self) {
+        self.touched.store(true, Ordering::Relaxed);
+    }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);

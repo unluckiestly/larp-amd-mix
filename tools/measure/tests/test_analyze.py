@@ -18,6 +18,11 @@ import support
 from support import analyze
 
 
+def text_of(path: Path, encoding: str) -> str:
+    """The text of a file written with a two-byte byte order mark, without the mark."""
+    return path.read_bytes()[2:].decode(encoding)
+
+
 class AnalyzeTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="larp-analyze-test-")
@@ -49,6 +54,20 @@ class AnalyzeTests(unittest.TestCase):
             self.assertEqual(report["source"][key], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertNotIn(b"\r\n", paths["report"].read_bytes())
 
+    def test_utf16_files_with_a_byte_order_mark_are_read(self):
+        # Windows PowerShell's `>` and Out-File write UTF-16 with a byte order mark.
+        for encoding, mark in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            with self.subTest(encoding=encoding):
+                paths = support.write_run(self.dir, tag=encoding)
+                for key in ("summary", "csv", "log"):
+                    text = paths[key].read_text(encoding="utf-8")
+                    paths[key].write_bytes(mark + text.encode(encoding))
+                self.assertEqual(analyze.read_text(paths["summary"]), text_of(paths["summary"], encoding))
+                code, report, _ = support.run_analyze(paths)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["status"], "pass")
+                self.assertEqual(report["flags"], [])
+
     def test_na_first_row_is_not_an_error(self):
         # PresentMon writes NA for the first MsBetweenPresents; a real capture
         # must still pass.
@@ -71,7 +90,8 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(metrics["frames_over_250ms"], 1)
         self.assertEqual(metrics["frames_over_500ms"], 1)
         self.assertEqual(metrics["frames_over_1000ms"], 0)
-        self.assertEqual(metrics["fps"], round(1000.0 / 16.7, 2))
+        # 100 intervals span 2.2533 seconds, including the 600 ms hitch.
+        self.assertEqual(metrics["fps"], 44.38)
         self.assertIsNotNone(metrics["p95_ms"])
         self.assertIsNotNone(metrics["p99_ms"])
 

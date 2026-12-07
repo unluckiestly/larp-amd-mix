@@ -96,6 +96,29 @@ jobs:
             else if (!filesComplete) notes.push('- **Security gate:** incomplete file list. An admin review is required to check changes under `.github/`.');
             if (totalLines > 800) notes.push(`- **Large PR (${totalLines} lines across ${files.length} files):** please consider splitting into focused PRs for faster review and clean bisecting.`);
 
+            // New LARP_* settings: every one should have a line in docs/environment-variables.md.
+            const added = new Set();
+            for (const f of files) {
+              if (!f.filename.endsWith('.rs') || !f.patch) continue;
+              for (const line of f.patch.split('\n')) {
+                if (!line.startsWith('+')) continue;
+                for (const m of line.matchAll(/"(LARP_[A-Z0-9_]+)"/g)) added.add(m[1]);
+              }
+            }
+            if (added.size) {
+              let documented = '';
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path: 'docs/environment-variables.md', ref: pr.base.ref });
+                documented = Buffer.from(data.content, 'base64').toString('utf8');
+              } catch (_) {}
+              const docPatch = (files.find(f => f.filename === 'docs/environment-variables.md') || {}).patch || '';
+              const missing = [...added].filter(v => !documented.includes(v) && !docPatch.includes(v)).sort();
+              if (missing.length) {
+                const shown = missing.slice(0, 12).map(v => `\`${v}\``).join(', ') + (missing.length > 12 ? `, and ${missing.length - 12} more` : '');
+                notes.push(`- **Settings:** reads ${missing.length} \`LARP_\` setting(s) not in \`docs/environment-variables.md\`: ${shown}. Document each one, or drop the ones only needed while developing.`);
+              }
+            }
+
             const marker = '<!-- larp-pr-guardrails -->';
             const body = `${marker}\n### Automated PR Summary\n${notes.join('\n')}`;
             const comments = await github.paginate(github.rest.issues.listComments, {

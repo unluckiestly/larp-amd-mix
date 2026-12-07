@@ -20,6 +20,12 @@ CARD = {
     "copy_wait": r"behind a wait for the copy queue ([\d.]+)",
     "bvh": r"ray-tracing structure builds ([\d.]+)",
 }
+MEMORY = {
+    "vram_used_mb": r"the card's own in use ([\d.]+) MB",
+    "vram_budget_mb": r"the card's own in use [\d.]+ MB of a budget of ([\d.]+) MB",
+    "shared_used_mb": r"the PC's shared with the card in use ([\d.]+) MB",
+    "shared_budget_mb": r"the PC's shared with the card in use [\d.]+ MB of ([\d.]+) MB",
+}
 
 
 def number(line, pattern):
@@ -43,6 +49,14 @@ def timestamp(text):
         return datetime.fromisoformat(clock + zone.replace("Z", "+00:00")).astimezone(timezone.utc)
     except (ValueError, OverflowError) as exc:
         raise ValueError(f"invalid timestamp {text!r}") from exc
+
+
+def log_encoding(path):
+    """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
+    with path.open("rb") as src:
+        mark = src.read(2)
+    # Both codecs drop the mark, which would otherwise precede the first timestamp.
+    return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
 
 
 def windows(lines, start=None, end=None):
@@ -76,6 +90,8 @@ def windows(lines, start=None, end=None):
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:
                 row.update({k: number(line, p) for k, p in CARD.items()})
+        elif row and "card memory, the system's count:" in line:
+            row.update({k: number(line, p) for k, p in MEMORY.items()})
     if row and row.get("ms"):
         yield row
 
@@ -91,7 +107,25 @@ def summarize(rows):
             return None
         return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
 
+    def peak(key):
+        values = [r[key] for r in rows if r.get(key) is not None]
+        return round(max(values), 3) if values else None
+
+    def peak_percent(used_key, budget_key):
+        ratios = [
+            100 * r[used_key] / r[budget_key]
+            for r in rows
+            if r.get(used_key) is not None and r.get(budget_key) not in (None, 0)
+        ]
+        return round(max(ratios), 2) if ratios else None
+
     metrics = {k: average(k) for k in (*HOST, *CARD)}
+    memory = dict(
+        peak_vram_used_mb=peak("vram_used_mb"),
+        peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
+        peak_shared_used_mb=peak("shared_used_mb"),
+        peak_shared_budget_percent=peak_percent("shared_used_mb", "shared_budget_mb"),
+    )
     return dict(
         start=rows[0]["utc"],
         end=rows[-1]["utc"],
@@ -101,7 +135,11 @@ def summarize(rows):
         median_window_p95=statistics.median(r["p95"] for r in rows),
         worst=max(r["worst"] for r in rows),
         **metrics,
-        coverage={k: sum(r.get(k) is not None for r in rows) for k in metrics},
+        **memory,
+        coverage={
+            k: sum(r.get(k) is not None for r in rows)
+            for k in (*metrics, *MEMORY)
+        },
     )
 
 
@@ -116,7 +154,7 @@ if __name__ == "__main__":
         start, end = timestamp(args.start), timestamp(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
-        with args.log.open(encoding="utf-8", errors="replace") as src:
+        with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
             rows = list(windows(src, start, end))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

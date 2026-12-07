@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -109,6 +110,61 @@ class FrameTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(message, result.stderr)
             self.assertEqual(list(Path(folder).iterdir()), [log])
+
+    def test_card_memory_is_recorded_and_peak_usage_is_reported(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 60 frames: median 16, 95th percentile 20, longest 24",
+            "60 fps, 16.7 ms/frame, 4000 draws/frame; dropped per frame: 0",
+            "card memory, the system's count: the card's own in use 4096 MB of a budget of 8192 MB, the PC's shared with the card in use 512 MB of 16384 MB",
+            "2026-01-01T00:00:02Z times between presents over 60 frames: median 17, 95th percentile 21, longest 25",
+            "59 fps, 16.9 ms/frame, 4100 draws/frame; dropped per frame: 0",
+            "card memory, the system's count: the card's own in use 7168 MB of a budget of 8192 MB, the PC's shared with the card in use 1024 MB of 16384 MB",
+            "2026-01-01T00:00:04Z times between presents over 60 frames: median 18, 95th percentile 22, longest 26",
+            "58 fps, 17.2 ms/frame, 4200 draws/frame; dropped per frame: 0",
+        ]
+        rows = list(frame_report.windows(lines))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["vram_used_mb"], 4096)
+        self.assertEqual(rows[1]["shared_used_mb"], 1024)
+        self.assertNotIn("vram_used_mb", rows[2])
+
+        result = frame_report.summarize(rows)
+        self.assertEqual(result["peak_vram_used_mb"], 7168)
+        self.assertEqual(result["peak_vram_budget_percent"], 87.5)
+        self.assertEqual(result["peak_shared_used_mb"], 1024)
+        self.assertEqual(result["peak_shared_budget_percent"], 6.25)
+        self.assertEqual(result["coverage"]["vram_used_mb"], 2)
+        self.assertEqual(result["coverage"]["shared_used_mb"], 2)
+
+    def test_cli_reads_a_log_whatever_its_byte_order_mark(self):
+        # The launchers log through Windows PowerShell's Tee-Object, which writes UTF-16 LE with a mark.
+        text = (
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150\n"
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0\n"
+            "card memory, the system's count: the card's own in use 4096 MB of a budget of 8192 MB,"
+            " the PC's shared with the card in use 512 MB of 16384 MB\n"
+        )
+        logs = {
+            "utf-8": text.encode("utf-8"),
+            "utf-8 with a mark": b"\xef\xbb\xbf" + text.encode("utf-8"),
+            "utf-16 le": b"\xff\xfe" + text.encode("utf-16-le"),
+            "utf-16 be": b"\xfe\xff" + text.encode("utf-16-be"),
+        }
+        for name, data in logs.items():
+            with self.subTest(log=name), tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "run.log"
+                log.write_bytes(data)
+                result = subprocess.run(
+                    [sys.executable, frame_report.__file__, log, "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z",
+                     Path(folder) / "out"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(summary["frames"], 10)
+                self.assertEqual(summary["peak_vram_used_mb"], 4096)
+                self.assertEqual(summary["peak_vram_budget_percent"], 50.0)
+                self.assertEqual(summary["peak_shared_used_mb"], 512)
 
 
 if __name__ == "__main__":

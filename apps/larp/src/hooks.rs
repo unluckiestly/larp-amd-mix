@@ -492,6 +492,157 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// `fill` as it was, `find`, and where the key's pools and the item
+/// table's bucket count are (`larp_game::hooks::FrameItemLookup`).
+static FILL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ITEM_FIND: AtomicUsize = AtomicUsize::new(0);
+static ITEM_POOLS: AtomicUsize = AtomicUsize::new(0);
+static ITEM_BUCKETS: AtomicUsize = AtomicUsize::new(0);
+/// Items skipped because the table lacked their key.
+static ITEMS_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// `fill(flags, item, view, ...)`: seven arguments of a register's width or
+/// less, nothing returned.
+type FillFn = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize);
+type FindFn = unsafe extern "system" fn(u32) -> i32;
+
+/// The key `fill` looks `item` up by, made as it makes it: `0x1FFFF` for
+/// no item; else the item's pool (its byte at +0x30, five bits) at bit 17,
+/// its index in the pool (its distance from the pool's base over the
+/// pool's item size, seventeen bits) at bit 0, and the top ten bits of the
+/// slot's generation (shifted left five) at bit 22.
+///
+/// # Safety
+/// `item` is null or one of the title's items, and `pools` is the title's
+/// table of pools in its mapped image.
+unsafe fn item_key(pools: usize, item: usize) -> u32 {
+    if item == 0 {
+        return 0x1_FFFF;
+    }
+    // SAFETY: by contract; the reads are the ones `fill` makes before its probe.
+    unsafe {
+        let pool = u32::from(((item + 0x30) as *const u8).read());
+        let p = ((pools + pool as usize * 8) as *const usize).read();
+        let base = (p as *const u64).read();
+        let size = u64::from(((p + 8) as *const u32).read());
+        let index = ((item as u64).wrapping_sub(base) / size) as u32 & 0x1_FFFF;
+        let generations = ((p + 0x28) as *const usize).read();
+        let generation = ((generations + index as usize * 4) as *const u32).read();
+        ((pool & 0x1F) << 17) | index | ((generation << 5) & 0xFFC0_0000)
+    }
+}
+
+/// In place of `fill`: asks the title's own `find` for the item's key
+/// first, and skips an item whose key the table lacks, where `fill` would
+/// probe for it for good (issues #1739, #1768). An item the table has goes
+/// through `fill` as before.
+unsafe extern "system" fn fill_if_found(a: usize, item: usize, c: usize, d: usize, e: usize, f: usize, g: usize) {
+    // SAFETY: all four are stored before the detour is placed and never change.
+    let (original, find) = unsafe {
+        (
+            std::mem::transmute::<usize, FillFn>(FILL_ORIGINAL.load(Ordering::Acquire)),
+            std::mem::transmute::<usize, FindFn>(ITEM_FIND.load(Ordering::Relaxed)),
+        )
+    };
+    // SAFETY: `item` is what the title passed `fill`, the pools and the
+    // bucket count are the title's, and `find` reads the same table `fill`
+    // would, stopping at its first empty slot.
+    let (key, found) = unsafe {
+        let key = item_key(ITEM_POOLS.load(Ordering::Relaxed), item);
+        let buckets = (ITEM_BUCKETS.load(Ordering::Relaxed) as *const u32).read_volatile();
+        (key, buckets != 0 && find(key) >= 0)
+    };
+    if !found {
+        let n = ITEMS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::warn!(
+                key = format_args!("{key:#010x}"),
+                item = format_args!("{item:#x}"),
+                skipped = n,
+                "hook: a frame item the item table lacks is skipped (the title's lookup would probe for it for good and the frame would never end)"
+            );
+        }
+        return;
+    }
+    // SAFETY: the function as it was, with the arguments it was called with.
+    unsafe { original(a, item, c, d, e, f, g) }
+}
+
+/// Makes the frame's lookup of a visible item skip an item the item table
+/// lacks, in the image at `base`, if it is a build we have it for
+/// (`larp_game::hooks::FrameItemLookup`). Without it, a key the table lacks
+/// keeps a worker probing for good, the frame never ends, and 20 s later
+/// the title's watchdog ends the process with a write to 0 (issues #1739,
+/// #1768). The miss and the mechanism were found by danieltr3s (#1768);
+/// this asks the title's own lookup, so the table's layout and hash are not
+/// copied here. Call before the title runs.
+pub fn frame_item_lookup(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_item_lookup.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame item lookup): a missing item stops the frame for good");
+        return;
+    };
+    ITEM_FIND.store(base + l.find, Ordering::Relaxed);
+    ITEM_POOLS.store(base + l.pools, Ordering::Relaxed);
+    ITEM_BUCKETS.store(base + l.buckets, Ordering::Relaxed);
+    let f = &l.fill;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the entry bytes are whole instructions with no rip-relative
+    // operand and no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fill_if_found as *const () as usize, &FILL_ORIGINAL)
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: the frame's item lookup skips an item the item table lacks"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: frame item lookup at title+{:#x} not placed: {e}; a missing item stops the frame for good",
+            f.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod frame_item_lookup_tests {
+    use super::RETAIL_BUILD;
+
+    /// The prologue is eight pushes and a `sub rsp`: sixteen bytes of whole
+    /// instructions, within a detour's displacement, none RIP-relative.
+    #[test]
+    fn the_fill_prologue_fits_a_detour() {
+        let l = larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.frame_item_lookup).expect("the build's entry");
+        assert_eq!(l.fill.entry.len(), 16);
+        assert!((5..=19).contains(&l.fill.entry.len()));
+        assert!(l.fill.rip_relative.is_empty());
+        assert_eq!(&l.fill.entry[12..], &[0x48, 0x83, 0xEC, 0x28], "sub rsp, 28h ends it");
+    }
+
+    /// A null item's key is the title's `0x1FFFF`, read from nothing.
+    #[test]
+    fn a_null_item_has_the_titles_null_key() {
+        // SAFETY: a null item reads no memory.
+        assert_eq!(unsafe { super::item_key(0, 0) }, 0x1_FFFF);
+    }
+
+    /// The key packs pool, index and generation as `fill` does: an item at
+    /// index 3 of pool 7 (items of 0x40 bytes), whose slot's generation is
+    /// 0x01234567.
+    #[test]
+    fn the_key_is_packed_as_the_title_packs_it() {
+        let generations = [0x0123_4567u32; 8];
+        let mut items = vec![0u8; 0x40 * 8];
+        items[3 * 0x40 + 0x30] = 7;
+        let mut pool = [0u8; 0x30];
+        pool[..8].copy_from_slice(&(items.as_ptr() as u64).to_le_bytes());
+        pool[8..12].copy_from_slice(&0x40u32.to_le_bytes());
+        pool[0x28..0x30].copy_from_slice(&(generations.as_ptr() as u64).to_le_bytes());
+        let pools = [pool.as_ptr() as usize; 32];
+        // SAFETY: every read lands in the arrays above.
+        let key = unsafe { super::item_key(pools.as_ptr() as usize, items.as_ptr() as usize + 3 * 0x40) };
+        assert_eq!(key, (7 << 17) | 3 | ((0x0123_4567u32 << 5) & 0xFFC0_0000));
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);

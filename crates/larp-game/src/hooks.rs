@@ -338,6 +338,39 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The frame's lookup of a visible item in the table of the frame's items,
+/// whose probe has no end (issues #1739, #1768, #395's third crash). The
+/// fill (`frameheap_view_finish_fill_items`, its call at `+0x3195D`) calls
+/// `fill` for each item, which makes the item's key and walks the table's
+/// buckets for it with no test for an empty slot: a key the table lacks
+/// keeps that thread there for good, the frame never ends, and after 20 s
+/// the title's watchdog ends the process with a write to 0 at `+0x2215C35`.
+/// `find` is the title's own lookup in the same table, which stops at the
+/// first empty slot and returns -1 for a key the table lacks. The hook
+/// (`apps/larp` `hooks.rs` `frame_item_lookup`) asks `find` first and skips
+/// an item whose key is absent; `fill` returns nothing and its caller goes
+/// on to the next item either way. Why a key can be absent is not known:
+/// the console never gets there (it would spin as well), so this is a
+/// guard, and each skipped key is logged.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameItemLookup {
+    /// `fill(flags, item, view, ...)` (`+0x50EB750`, seven arguments,
+    /// nothing returned). Its key: `0x1FFFF` for a null item, else the
+    /// item's pool (the byte at `item+0x30`) in bits 17..21, its index in
+    /// that pool in bits 0..16 and the slot's generation in bits 22..31.
+    pub fill: Function,
+    /// `find(key) -> i32` (`+0x56C6340`): the slot of `key`, or -1.
+    pub find: usize,
+    /// Offset in the image of the table of pools the key is made from
+    /// (eight bytes each, by the item's pool byte; `+0xABBE7C0`): each
+    /// pool's base (u64 at +0), its item size (u32 at +8) and its
+    /// generations (a pointer at +0x28 to a u32 each).
+    pub pools: usize,
+    /// Offset in the image of the item table's bucket count (u32,
+    /// `+0x876FC48`); its buckets' pointer follows at +8.
+    pub buckets: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1207,6 +1240,10 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The frame's item lookup, made to skip an item the table lacks
+    /// instead of probing for it for good (`apps/larp` `hooks.rs`
+    /// `frame_item_lookup`).
+    pub frame_item_lookup: Option<FrameItemLookup>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1619,6 +1656,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         thread_mask: 0x26,
         camera: 0xC0,
         perspective: 0x6D0,
+    }),
+    // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 28h.
+    frame_item_lookup: Some(FrameItemLookup {
+        fill: Function {
+            rva: 0x50E_B750,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        find: 0x56C_6340,
+        pools: 0xABB_E7C0,
+        buckets: 0x876_FC48,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
     capacities: Some(Capacities {

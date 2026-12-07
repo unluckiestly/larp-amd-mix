@@ -5,8 +5,9 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -848,6 +849,9 @@ impl HostPipeline {
                 },
             )
         };
+        // The same code as bytes for the pipeline's name on disk, borrowed
+        // (a stage's DXIL runs to hundreds of kilobytes).
+        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -855,7 +859,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -920,12 +924,7 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
+            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1007,18 +1006,8 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1169,7 +1158,14 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let cast;
+    let device = match device2(device) {
+        Some(device) => device,
+        None => {
+            cast = device.cast::<ID3D12Device2>()?;
+            &cast
+        }
+    };
     super::blobs::pipeline(
         name,
         kind,
@@ -1192,6 +1188,24 @@ fn stream_pipeline<S>(
             }
         },
     )
+}
+
+/// The host device's `ID3D12Device2`, asked of it once rather than at each
+/// stream pipeline (mesh pipelines and those with the depth bounds test).
+/// Shared between threads: D3D12 devices are free-threaded (as `make`'s
+/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+struct Device2(ID3D12Device2);
+
+/// The `ID3D12Device2` of `device` if it is the device the first stream
+/// pipeline was made on and has one; `None` for any other (a test's second
+/// device), whose caller asks it afresh. The kept interface holds a
+/// reference on that device, so its address is never reused by another.
+fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
+    use windows::core::Interface;
+    static DEVICE2: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
+    let raw = device.as_raw() as usize;
+    let (saved, device2) = DEVICE2.get_or_init(|| (raw, device.cast::<ID3D12Device2>().ok().map(Device2)));
+    if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -1331,13 +1345,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+/// The bytes of a stage's shader code, borrowed from its translation (none
+/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
+/// description at.
+fn code_slice(t: Option<&Translated>) -> &[u8] {
+    t.map_or(&[], |t| &t.host.dxil[..])
 }
 
 fn root_signature(
@@ -1383,7 +1395,154 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+    }
+}
+
+/// A root signature shared by every host pipeline whose serialized root
+/// signature is the same. Made once, never changed after, and only read:
+/// D3D12 root signatures are free-threaded immutable objects (as `make`'s
+/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+struct SharedRoot(ID3D12RootSignature);
+
+/// The root signature `device` makes of the serialized `bytes`, made once
+/// per device and bytes: many title pipelines translate to the same few
+/// root signatures, and the host makes each anew otherwise. A failure is
+/// not kept. Keyed by the device's address as well, so a second device (a
+/// test's) never gets the first one's; the host itself makes one device for
+/// the run (`crate::host::host`).
+///
+/// Keying by the raw address is sound although the map holds no reference
+/// to the device itself: every root signature kept under an address is a
+/// child of that device, and a D3D12 device child holds a reference on the
+/// device that made it (`ID3D12DeviceChild::GetDevice` hands it back). The
+/// entries are never removed, so a device with an entry here stays alive
+/// for the process, and its address can never be freed and reused by
+/// another device that would then be served the first one's root signatures.
+fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::core::Interface;
+    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
+    static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
+    let raw = device.as_raw() as usize;
+    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
+        return Ok(root.0.clone());
+    }
+    // Made outside the lock: the driver may take a while.
+    // SAFETY: `bytes` is a whole serialized root signature.
+    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have made the same one meanwhile: every caller
+    // takes the one kept first.
+    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
+    Ok(kept.0.clone())
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_code_names_blobs_as_copied_code_did() {
+        let vs: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+        let ps: Vec<u8> = (0..777u32).map(|i| (i * 7 % 13) as u8).collect();
+        // The copies the names were made of before: a stage's bytes out of
+        // its description, none for an absent stage.
+        let copied = |code: Option<&[u8]>| -> Vec<u8> {
+            let desc = code.map_or(D3D12_SHADER_BYTECODE::default(), |c| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: c.as_ptr().cast(),
+                BytecodeLength: c.len(),
+            });
+            if desc.pShaderBytecode.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: points at `code`, alive here.
+            unsafe { std::slice::from_raw_parts(desc.pShaderBytecode.cast::<u8>(), desc.BytecodeLength) }.to_vec()
+        };
+        let root = [9u8, 8, 7];
+        let gs = [5u8; 33];
+        for (kind, code, state) in [
+            ("compute", vec![Some(&vs[..])], ""),
+            ("graphics", vec![Some(&vs[..]), Some(&ps[..])], "state"),
+            ("graphics", vec![Some(&vs[..]), None], "state"),
+            ("mesh triangles", vec![Some(&ps[..]), Some(&vs[..])], "mesh state"),
+        ] {
+            let borrowed: Vec<&[u8]> = code.iter().map(|c| c.unwrap_or(&[])).collect();
+            let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
+            let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
+            assert_eq!(
+                super::super::blobs::name(kind, &root, &borrowed, state),
+                super::super::blobs::name(kind, &root, &copies, state),
+                "{kind}"
+            );
+            let mut with_gs = borrowed.clone();
+            with_gs.push(&gs);
+            let mut copies_gs = copies.clone();
+            copies_gs.push(&gs);
+            assert_eq!(
+                super::super::blobs::name(kind, &root, &with_gs, state),
+                super::super::blobs::name(kind, &root, &copies_gs, state),
+            );
+        }
+        assert!(code_slice(None).is_empty());
+    }
+
+    /// A serialized root signature with `constants` root constants.
+    fn serialized_root(constants: u32) -> Vec<u8> {
+        let param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: constants },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: &param, ..Default::default() },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        // SAFETY: the description points at `param`, alive here.
+        unsafe {
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).expect("serialized");
+            let blob = blob.expect("blob");
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware adapter and WARP"]
+    fn root_signatures_and_device2_are_kept_per_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        let device = |adapter: Option<&windows::core::IUnknown>| {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: a plain device creation.
+            unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("device");
+            device.expect("device")
+        };
+        let hardware = device(None);
+        // SAFETY: plain DXGI calls.
+        let warp: IDXGIAdapter = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().expect("factory").EnumWarpAdapter() }
+            .expect("WARP");
+        let warp = device(Some(&warp.cast().expect("IUnknown")));
+        assert_ne!(hardware.as_raw(), warp.as_raw());
+
+        let (four, eight) = (serialized_root(4), serialized_root(8));
+        let a = cached_root(&hardware, &four).expect("made");
+        let b = cached_root(&hardware, &four).expect("kept");
+        assert_eq!(a.as_raw(), b.as_raw(), "one root signature per device and bytes");
+        assert_ne!(a.as_raw(), cached_root(&hardware, &eight).expect("made").as_raw());
+        let w = cached_root(&warp, &four).expect("made on WARP");
+        assert_ne!(a.as_raw(), w.as_raw(), "another device makes its own");
+        assert_eq!(w.as_raw(), cached_root(&warp, &four).expect("kept").as_raw());
+        assert!(cached_root(&hardware, b"not a root signature").is_err());
+        assert!(cached_root(&hardware, b"not a root signature").is_err(), "a failure is not kept");
+
+        let first = device2(&hardware).expect("ID3D12Device2");
+        assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
+        assert!(device2(&warp).is_none(), "another device asks afresh");
     }
 }
 

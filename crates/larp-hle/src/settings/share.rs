@@ -123,7 +123,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; CNF-Larp settings export (F10 menu). Share this file and import it with\n\
+        "; LarpCity settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
@@ -252,7 +252,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
-            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == l.key) {
+            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
@@ -789,6 +789,15 @@ mod tests {
                 assert_eq!(pick, n.checked_sub(1), "{} = {text}", def.key);
             }
         }
+    }
+
+    #[test]
+    fn an_export_with_an_old_key_still_imports() {
+        let text = "[larp-settings]\nversion = 1\n[settings]\ntex_lod_scale_global = 0.75\n";
+        let plan = plan(&parse(text).unwrap());
+        assert_eq!(plan.settings.len(), 1);
+        assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
+        assert!(plan.ignored.is_empty());
     }
 
     #[test]

@@ -796,6 +796,44 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (2, 0x02, VIEW), // touchpad click
 ];
 
+/// Offsets of `(sticks, triggers, buttons)` inside a Sony HID input report.
+fn report_offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, usize, usize)> {
+    match (pad, report_id, bluetooth) {
+        (Sony::DualSense, 0x01, false) => Some((1, 5, 8)),
+        (Sony::DualSense, 0x31, true) => Some((2, 6, 9)),
+        (Sony::DualSense, 0x01, true) => Some((1, 8, 5)),
+        (Sony::DualShock4, 0x01, _) => Some((1, 8, 5)),
+        (Sony::DualShock4, 0x11, _) => Some((3, 10, 7)),
+        _ => None,
+    }
+}
+
+/// Raw `(create_or_share_held, touchpad_click_held)` bits for a Sony HID report.
+#[cfg(any(windows, test))]
+fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
+    let Some(&report_id) = report.first() else {
+        return (false, false);
+    };
+    let Some((_, _, buttons)) = report_offsets(pad, report_id, bluetooth) else {
+        return (false, false);
+    };
+    if report.len() < buttons + 3 {
+        return (false, false);
+    }
+    let bytes = &report[buttons..buttons + 3];
+    (bytes[1] & 0x10 != 0, bytes[2] & 0x02 != 0)
+}
+
+/// Applies a split-click right-half override (`VIEW` -> `MENU`) while keeping
+/// `VIEW` set if Create/Share is held simultaneously.
+#[cfg(any(windows, test))]
+fn apply_split_click(state: &mut PadState, create_held: bool) {
+    if !create_held {
+        state.buttons &= !VIEW;
+    }
+    state.buttons |= MENU;
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -807,14 +845,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
 pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadState> {
     // Offsets of the sticks (LX LY RX RY), the triggers (L2 R2) and the
     // three button bytes.
-    let (sticks, triggers, buttons) = match (pad, report.first()?, bluetooth) {
-        (Sony::DualSense, 0x01, false) => (1, 5, 8),
-        (Sony::DualSense, 0x31, true) => (2, 6, 9),
-        (Sony::DualSense, 0x01, true) => (1, 8, 5),
-        (Sony::DualShock4, 0x01, _) => (1, 8, 5),
-        (Sony::DualShock4, 0x11, _) => (3, 10, 7),
-        _ => return None,
-    };
+    let (sticks, triggers, buttons) = report_offsets(pad, *report.first()?, bluetooth)?;
     if report.len() < sticks + 4 || report.len() < triggers + 2 || report.len() < buttons + 3 {
         return None;
     }
@@ -1075,7 +1106,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, pads_into, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1110,6 +1141,19 @@ pub(super) fn mode() -> Mode {
         parse_dualsense_mode(std::env::var("LARP_DUALSENSE").ok().as_deref())
     });
     *MODE
+}
+
+/// Whether PlayStation capacitive touchpad world-map navigation should keep
+/// the `mapmouse` map camera hooks installed even under `LARP_CONTROLS=pad`.
+pub(crate) fn touchpad_map_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        mode() != Mode::Off && super::touchpad::mode().map_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
@@ -1202,10 +1246,10 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, clear_effects,
-        dongle_empty, effect_off, enabled, lightbar, mac, parse, release_report,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
-        triggers,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
+        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
+        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1232,6 +1276,9 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
+        /// on poll until its expiration so it never sticks if HID reports pause.
+        touch_pulse: Option<(u32, Instant)>,
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
@@ -1254,20 +1301,26 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
         out.clear();
-        out.extend(pads.iter().filter_map(|pad| Some((pad.id, pad.state?))));
+        out.extend(pads.iter().filter_map(|pad| {
+            let mut state = pad.state?;
+            if let Some((buttons, expires)) = pad.touch_pulse
+                && now < expires
+            {
+                state.buttons |= buttons;
+            }
+            Some((pad.id, state))
+        }));
     }
 
-    /// The open pads' latest states with their connection ids, oldest
+    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+        fill_states_at(pads, Instant::now(), out);
+    }
+
+    /// Fills `out` with the open pads' latest states and connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
-    pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
-        let mut out = Vec::new();
-        pads_into(&mut out);
-        out
-    }
-
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
@@ -1282,7 +1335,7 @@ mod host {
         fill_states(&pads, out)
     }
 
-    /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
+    /// Asks pad `id` (a connection id from [`pads_into`]) to run its motors at
     /// these speeds; its reader sends them with the next report. A pad that
     /// went away is ignored.
     pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
@@ -1362,6 +1415,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            touch_pulse: None,
             rumble: (0x8000, 0x4000),
             releasing,
         });
@@ -1376,26 +1430,61 @@ mod host {
             buttons: 0x4,
             ..Default::default()
         };
-        let pad = |id, state| Pad {
+        let pad = |id, state, touch_pulse| Pad {
             id,
             handle: 0,
             path: Vec::new(),
             mac: None,
             state,
+            touch_pulse,
             rumble: (0, 0),
             releasing: false,
         };
-        let pads = [pad(1, Some(state)), pad(2, None)];
+        let t0 = Instant::now();
+        let pads = [
+            pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
+            pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
+        ];
         let mut out = Vec::with_capacity(2);
         out.push((99, PadState::default()));
         let pointer = out.as_ptr();
         let capacity = out.capacity();
 
-        fill_states(&pads, &mut out);
-
-        assert_eq!(out, [(1, state)]);
+        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out);
+        assert_eq!(
+            out,
+            [(
+                1,
+                PadState {
+                    buttons: 0x4 | super::UP,
+                    ..Default::default()
+                }
+            )]
+        );
         assert_eq!(out.capacity(), capacity);
         assert_eq!(out.as_ptr(), pointer);
+
+        // Once expired, the swipe pulse stops merging automatically even without new HID reports.
+        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
+        assert_eq!(out, [(1, state)]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn split_click_override_keeps_create_view_bit_when_both_held() {
+        let mut only_touchpad = PadState {
+            buttons: super::VIEW,
+            ..Default::default()
+        };
+        apply_split_click(&mut only_touchpad, false);
+        assert_eq!(only_touchpad.buttons, super::MENU);
+
+        let mut with_create = PadState {
+            buttons: super::VIEW,
+            ..Default::default()
+        };
+        apply_split_click(&mut with_create, true);
+        assert_eq!(with_create.buttons, super::VIEW | super::MENU);
     }
 
     /// Windows sizes each report buffer for its top-level HID collection.
@@ -1585,6 +1674,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            touch_pulse: None,
                             rumble: (0, 0),
                             releasing: false,
                         });
@@ -1653,13 +1743,19 @@ mod host {
             dongle,
             bluetooth,
         } = link;
-        // Sets the state, and tells the motor speeds the title wants.
-        let set = |state: Option<PadState>| {
+        // Sets the state (and optional touchpad pulse update), returning the
+        // motor speeds the title wants.
+        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
+                if let Some(pulse) = pulse {
+                    pad.touch_pulse = pulse;
+                }
                 pad.rumble
             })
         };
+        let touchpad_mode = super::super::touchpad::mode();
+        let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -1787,7 +1883,8 @@ mod host {
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
-                set(None);
+                touchpad.reset();
+                set(None, Some(None));
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -1800,13 +1897,50 @@ mod host {
             }
             let report = &reports.input[..got as usize];
             // The adapter without a pad: nothing held, and no pad listed.
+            let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
+                touchpad.reset();
+                pulse_update = Some(None);
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(Some)
+                parse(kind, report, bluetooth).map(|mut state| {
+                    if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
+                        let packets =
+                            super::super::touchpad::parse_report(kind, report, bluetooth);
+                        let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
+                        let now = Instant::now();
+                        let out = touchpad.update(
+                            touchpad_mode,
+                            &packets,
+                            click_held,
+                            crate::mapmouse::is_map_active(),
+                            crate::settings::is_open(),
+                            now,
+                        );
+                        if out.click_as_menu {
+                            apply_split_click(&mut state, create_held);
+                        }
+                        if out.map_pan != [0.0, 0.0] {
+                            crate::mapmouse::on_touchpad_drag(out.map_pan[0], out.map_pan[1]);
+                        }
+                        if out.map_zoom != 0 {
+                            crate::mapmouse::on_touchpad_zoom(out.map_zoom);
+                        }
+                        if out.clear_pulse {
+                            pulse_update = Some(None);
+                        }
+                        if out.pulse_buttons != 0 {
+                            pulse_update = Some(Some((
+                                out.pulse_buttons,
+                                now + super::super::touchpad::PULSE_DURATION,
+                            )));
+                        }
+                    }
+                    Some(state)
+                })
             };
             if let Some(state) = state
-                && let Some(asked) = set(state)
+                && let Some(asked) = set(state, pulse_update)
             {
                 wanted = asked;
             }
@@ -2554,6 +2688,13 @@ mod tests {
 
         let ds4 = release_report(Sony::DualShock4, false, 32, false);
         assert_eq!(&ds4[..6], &[0x05, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[cfg(windows)]
+    fn pads() -> Vec<(u64, PadState)> {
+        let mut out = Vec::new();
+        pads_into(&mut out);
+        out
     }
 
     /// With a pad connected: sends the fixed test effect (feedback on the

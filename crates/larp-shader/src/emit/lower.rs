@@ -2308,7 +2308,7 @@ pub(super) fn host_is_amd() -> bool {
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
 /// is made).
-fn coherent_views_enabled() -> bool {
+pub fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
         Ok("0") => Some(false),
@@ -2853,7 +2853,7 @@ impl<'a> Lower<'a> {
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
         // on a WGP (two CUs with separate caches), where a read after the barrier can observe
-        // stale bytes rewritten by the other CU (tearing NPC/Jason mouths in `0aa7934094794dbf`,
+        // stale bytes rewritten by the other CU (tearing NPC mouths in `0aa7934094794dbf`,
         // #1119). On for AMD hosts; `LARP_COHERENT_VIEWS=0`/`1` forces it. (Ported from
         // blueoutpost/CNF-Larp-linux-amd.)
         if matches!(x.native.stage, HwStage::Cs)
@@ -16219,10 +16219,19 @@ mod int_image_load_tests {
     }
 
     /// A pixel program that writes its lane's own number to its target, as a
-    /// console wave of 32 or of 64 lanes.
-    fn emit_lane_number_ps(wave64: bool) -> Vec<u8> {
-        // v_mbcnt_lo_u32_b32 v4, -1, 0; v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
-        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec();
+    /// console wave of 32 or of 64 lanes: the count of all lanes below this one
+    /// in the wave's low half (`lo`), in its high half (`hi`), or in both, which
+    /// is how the number of a lane of a 64-lane wave is taken.
+    fn emit_lane_number_ps(wave64: bool, lo: bool, hi: bool) -> Vec<u8> {
+        // (v_mbcnt_lo_u32_b32 v4, -1, 0;) (v_mbcnt_hi_u32_b32 v4, -1, 0 or v4;)
+        // v_cvt_f32_u32 v4, v4; exp mrt0 v4, v4, v4, v4 done vm
+        let mut words = Vec::new();
+        if lo {
+            words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128));
+        }
+        if hi {
+            words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
+        }
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
         let native = NativeProgram {
             stage: HwStage::Ps,
@@ -16278,11 +16287,20 @@ mod int_image_load_tests {
         // lane is masked to the console's wave: one `and` more than the same
         // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
         // all get 32, and glass that dithers by lane number shows bands.
-        let (wave32, wave64) = (
-            dxil_ands(&emit_lane_number_ps(false)),
-            dxil_ands(&emit_lane_number_ps(true)),
-        );
-        assert_eq!(wave32, wave64 + 1, "`and`s: wave32 {wave32}, wave64 {wave64}");
+        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
+        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
+        // It takes the same lane, so in a wave32 program it is masked too (one
+        // `and` more): no lane of the console's wave is past 31, and it adds
+        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
+        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // The pair, low half then high half added to it, is how a 64-lane wave's
+        // lane number is taken. Both instructions use the one masked lane: one
+        // `and` more for the two of them.
+        let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
+        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]

@@ -87,6 +87,16 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
 
+// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return device->GetResourceAllocationInfo(0, 1, desc);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
+#endif
+}
+
 // LARP_TEX_SIZE_ONCE: the device's size answer for a description does not change, so it is asked once per
 // description (the placed textures repeat a few hundred shapes).
 static unsigned long g_size_once = 0;
@@ -97,7 +107,7 @@ static std::map<AskKey, D3D12_RESOURCE_ALLOCATION_INFO>& ask_cache() {
     return m;
 }
 static D3D12_RESOURCE_ALLOCATION_INFO size_ask(ID3D12Device* device, const D3D12_RESOURCE_DESC* d) {
-    if (!g_size_once) return device->GetResourceAllocationInfo(0, 1, d);
+    if (!g_size_once) return allocation_info(device, d);
     const AskKey key((UINT)d->Dimension, d->Alignment, d->Width, d->Height, d->DepthOrArraySize, d->MipLevels,
                      (UINT)d->Format, d->SampleDesc.Count, d->SampleDesc.Quality, (UINT)d->Layout, (UINT)d->Flags);
     AcquireSRWLockShared(&g_size_lock);
@@ -106,7 +116,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO size_ask(ID3D12Device* device, const D3D12
     const D3D12_RESOURCE_ALLOCATION_INFO found = hit ? it->second : D3D12_RESOURCE_ALLOCATION_INFO{};
     ReleaseSRWLockShared(&g_size_lock);
     if (hit) return found;
-    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, d);
+    const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(device, d);
     if (info.SizeInBytes != UINT64_MAX) {
         AcquireSRWLockExclusive(&g_size_lock);
         if (ask_cache().size() < 8192) ask_cache().emplace(key, info);

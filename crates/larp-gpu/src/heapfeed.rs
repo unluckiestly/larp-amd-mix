@@ -222,9 +222,109 @@ struct Heap {
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+/// Maximum destination gap (in bytes) bridged when coalescing queued fed-heap
+/// copies into contiguous upload blocks (`LARP_HEAP_COALESCE_GAP`; default `0` =
+/// direct single-copy upload path, set e.g. `4096` to opt into CPU-staged gap coalescing).
+const DEFAULT_COALESCE_GAP: u64 = 0;
+/// Size of one cached-RAM staging slab (4 MiB).
+const RAM_CHUNK_SIZE: usize = 4 << 20;
+/// Maximum bytes in one coalesced GPU upload block (matches `Staging`'s 4 MiB arena cap).
+const MAX_COALESCE_BLOCK: u64 = 4 << 20;
+/// Maximum idle cached-RAM slabs retained across drains (16 * 4 MiB = 64 MiB).
+const MAX_FREE_RAM_CHUNKS: usize = 16;
+
+fn coalesce_gap() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let gap = match std::env::var("LARP_HEAP_COALESCE_GAP").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") | Some("false") => 0,
+            Some(s) if !s.is_empty() => s.parse::<u64>().unwrap_or(DEFAULT_COALESCE_GAP),
+            _ => DEFAULT_COALESCE_GAP,
+        };
+        tracing::info!(
+            "fed graphics heap: LARP_HEAP_COALESCE_GAP={gap} (0=direct per-announcement copies)"
+        );
+        gap
+    })
+}
+
+/// One announced range staged in cached RAM before coalescing on drain.
+struct Pending {
+    /// Offset from the fed heap's start.
+    at: u64,
+    /// Byte length.
+    len: usize,
+    /// Index into `RamPool::chunks`.
+    chunk: usize,
+    /// Byte offset inside `chunks[chunk]`.
+    off: usize,
+    /// Arrival sequence within this drain (preserves exact write order on overlaps).
+    seq: u32,
+}
+
+/// Cached-RAM slabs holding CPU snapshots of pending announcements.
+/// Each `Box<[u8]>` has a stable address while owned by `chunks`, so
+/// [`Taking`] can copy into it with [`Feed`]'s lock released.
+struct RamPool {
+    chunks: Vec<Box<[u8]>>,
+    used: usize,
+    free: Vec<Box<[u8]>>,
+}
+
+impl RamPool {
+    const fn new() -> RamPool {
+        RamPool { chunks: Vec::new(), used: 0, free: Vec::new() }
+    }
+
+    fn alloc(&mut self, len: usize) -> (usize, usize, *mut u8) {
+        if len <= RAM_CHUNK_SIZE {
+            if let Some(last) = self.chunks.last_mut()
+                && last.len() - self.used >= len
+            {
+                let off = self.used;
+                self.used += len;
+                // SAFETY: `off + len <= last.len()`.
+                let ptr = unsafe { last.as_mut_ptr().add(off) };
+                let ci = self.chunks.len() - 1;
+                return (ci, off, ptr);
+            }
+            let mut slab = self
+                .free
+                .pop()
+                .unwrap_or_else(|| vec![0u8; RAM_CHUNK_SIZE].into_boxed_slice());
+            let ptr = slab.as_mut_ptr();
+            let ci = self.chunks.len();
+            self.chunks.push(slab);
+            self.used = len;
+            return (ci, 0, ptr);
+        }
+        let mut slab = vec![0u8; len].into_boxed_slice();
+        let ptr = slab.as_mut_ptr();
+        let ci = self.chunks.len();
+        self.chunks.push(slab);
+        self.used = len;
+        (ci, 0, ptr)
+    }
+
+    fn take_chunks(&mut self) -> Vec<Box<[u8]>> {
+        self.used = 0;
+        std::mem::take(&mut self.chunks)
+    }
+
+    fn recycle(&mut self, chunks: Vec<Box<[u8]>>) {
+        for c in chunks {
+            if c.len() == RAM_CHUNK_SIZE && self.free.len() < MAX_FREE_RAM_CHUNKS {
+                self.free.push(c);
+            }
+        }
+    }
+}
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    pending: Vec<Pending>,
+    ram: RamPool,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -448,6 +548,8 @@ impl Feed {
         Feed {
             heap: None,
             queued: Vec::new(),
+            pending: Vec::new(),
+            ram: RamPool::new(),
             staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
             cards_own: Vec::new(),
             #[cfg(feature = "diagnostics")]
@@ -463,6 +565,7 @@ impl Feed {
     /// the queue from here on. The only way out of the queue, and the only
     /// place a piece stops waiting in its arena: first every [`Taking`] of
     /// `unfinished` has ended, and with the lock held none begins.
+    #[cfg(test)]
     fn drain(&mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64) -> Vec<Queued> {
         let began = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         unfinished.wait();
@@ -489,7 +592,17 @@ impl Feed {
             return;
         }
         self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
-        QUEUED.store(self.queued.len(), Ordering::Release);
+        QUEUED.store(self.queued.len() + self.pending.len(), Ordering::Release);
+    }
+
+    /// Stages title bytes `[from, to)` into cached RAM for gap-coalesced upload on drain.
+    fn queue_pending(&mut self, start: usize, from: usize, to: usize) -> Owed {
+        let len = to - from;
+        let (chunk, off, dst) = self.ram.alloc(len);
+        let seq = self.pending.len() as u32;
+        self.pending.push(Pending { at: (from - start) as u64, len, chunk, off, seq });
+        QUEUED.store(self.queued.len() + self.pending.len(), Ordering::Release);
+        Owed { src: from, dst, len }
     }
 
     /// Upload memory for title bytes `[from, to)` of the heap, and their
@@ -792,7 +905,21 @@ pub fn written(address: usize, len: usize, event: Event) {
                 whole
             };
             let mut kept = 0;
+            #[cfg(feature = "diagnostics")]
+            let use_pending = coalesce_gap() > 0 && feed.model.is_none();
+            #[cfg(not(feature = "diagnostics"))]
+            let use_pending = coalesce_gap() > 0;
             for (a, b) in pieces {
+                if use_pending {
+                    let bytes = feed.queue_pending(start, a, b);
+                    if let Some(before) = std::mem::replace(&mut owed, Some(bytes)) {
+                        before.take();
+                    }
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    continue;
+                }
                 match feed.queue(start, a, b, &mut made) {
                     Ok(bytes) => {
                         if let Some(before) = std::mem::replace(&mut owed, bytes) {
@@ -1920,19 +2047,171 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Cuts `len` bytes from `FEED`'s staging arenas, allocating outside the lock if needed.
+fn cut_staging(len: u64, made: &mut Option<Made>) -> Option<Piece> {
+    loop {
+        let want = {
+            let mut feed = feed();
+            match feed.staging.cut_from(len, made) {
+                Ok(piece) => return Some(piece),
+                Err(want) => want,
+            }
+        };
+        drop(made.take());
+        match want.make() {
+            Some(m) => *made = Some(m),
+            None => {
+                no_upload_memory();
+                return None;
+            }
+        }
+    }
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// Pending CPU-staged ranges are sorted and gap-coalesced into contiguous upload
+/// blocks (bridging gaps up to `LARP_HEAP_COALESCE_GAP` that never cross `cards_own`).
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let next = Vec::with_capacity(QUEUE_ROOM);
+    let (mut queued, mut pending, chunks, heap_start, cards_own_rel, buffer) = {
+        let next_q = Vec::with_capacity(QUEUE_ROOM);
+        let next_p = Vec::with_capacity(QUEUE_ROOM);
         let mut feed = feed();
-        let queued = feed.drain(&UNFINISHED, next, number);
-        if queued.is_empty() {
+        let began = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+        UNFINISHED.wait();
+        if let Some(began) = began {
+            count(DRAIN_NS, began.elapsed().as_nanos() as u64);
+        }
+        QUEUED.store(0, Ordering::Release);
+        let queued = std::mem::replace(&mut feed.queued, next_q);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let pending = std::mem::replace(&mut feed.pending, next_p);
+        let chunks = feed.ram.take_chunks();
+        if queued.is_empty() && pending.is_empty() {
+            feed.ram.recycle(chunks);
             return None;
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let Some(heap) = &feed.heap else {
+            feed.ram.recycle(chunks);
+            return None;
+        };
+        let heap_start = heap.start;
+        let cards_own_rel: Vec<(u64, u64)> = if pending.is_empty() {
+            Vec::new()
+        } else {
+            feed.cards_own
+                .iter()
+                .filter_map(|&(a, b)| {
+                    let lo = a.max(heap_start);
+                    let hi = b.min(heap.end);
+                    (lo < hi).then_some(((lo - heap_start) as u64, (hi - heap_start) as u64))
+                })
+                .collect()
+        };
+        (queued, pending, chunks, heap_start, cards_own_rel, heap.shadow.buffer.clone())
     };
+
+    if !pending.is_empty() {
+        pending.sort_unstable_by_key(|p| (p.at, p.seq));
+        let gap_limit = coalesce_gap();
+        let crosses_cards_own =
+            |lo: u64, hi: u64| lo < hi && cards_own_rel.iter().any(|&(ca, cb)| ca < hi && cb > lo);
+
+        let mut cut_arenas: Vec<Option<usize>> = Vec::new();
+        let mut made: Option<Made> = None;
+        let mut i = 0;
+        while i < pending.len() {
+            let b_start = pending[i].at;
+            let mut b_end = b_start + pending[i].len as u64;
+            let mut has_overlap = false;
+            let mut j = i + 1;
+            while j < pending.len() {
+                let next = &pending[j];
+                let next_end = next.at + next.len as u64;
+                if next.at < b_end {
+                    has_overlap = true;
+                    b_end = b_end.max(next_end);
+                    j += 1;
+                } else {
+                    let gap = next.at - b_end;
+                    if gap <= gap_limit
+                        && next_end.saturating_sub(b_start) <= MAX_COALESCE_BLOCK
+                        && !crosses_cards_own(b_end, next.at)
+                    {
+                        b_end = next_end;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let block_len = b_end - b_start;
+            let Some(piece) = cut_staging(block_len, &mut made) else {
+                break;
+            };
+            if !has_overlap {
+                let mut cursor = b_start;
+                for p in &pending[i..j] {
+                    if p.at > cursor {
+                        let gap_len = (p.at - cursor) as usize;
+                        let dst_off = (cursor - b_start) as usize;
+                        // SAFETY: `dst_off + gap_len <= block_len`, within `piece.data`.
+                        take(heap_start + cursor as usize, unsafe { piece.data.add(dst_off) }, gap_len);
+                    }
+                    let dst_off = (p.at - b_start) as usize;
+                    let src = &chunks[p.chunk][p.off..p.off + p.len];
+                    // SAFETY: `dst_off + p.len <= block_len`, disjoint from cached RAM `src`.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), piece.data.add(dst_off), p.len) };
+                    cursor = p.at + p.len as u64;
+                }
+            } else {
+                // Fill uncovered gaps from title memory first (slice is still sorted by `at`).
+                let mut cursor = b_start;
+                for p in &pending[i..j] {
+                    if p.at > cursor {
+                        let gap_len = (p.at - cursor) as usize;
+                        let dst_off = (cursor - b_start) as usize;
+                        // SAFETY: `dst_off + gap_len <= block_len`, within `piece.data`.
+                        take(heap_start + cursor as usize, unsafe { piece.data.add(dst_off) }, gap_len);
+                    }
+                    cursor = cursor.max(p.at + p.len as u64);
+                }
+                // Replay overlapping snapshots in arrival (`seq`) order so later writes win.
+                pending[i..j].sort_unstable_by_key(|p| p.seq);
+                for p in &pending[i..j] {
+                    let dst_off = (p.at - b_start) as usize;
+                    let src = &chunks[p.chunk][p.off..p.off + p.len];
+                    // SAFETY: `dst_off + p.len <= block_len`, disjoint from cached RAM `src`.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), piece.data.add(dst_off), p.len) };
+                }
+            }
+
+            cut_arenas.push(piece.arena);
+            queued.push(Queued {
+                buffer: piece.buffer,
+                offset: piece.offset,
+                arena: piece.arena,
+                at: b_start,
+                len: block_len,
+                pieces: 1,
+            });
+            i = j;
+        }
+        drop(made);
+
+        let mut feed = feed();
+        for arena in cut_arenas {
+            feed.staging.taken(arena, number);
+        }
+        feed.ram.recycle(chunks);
+    } else if !chunks.is_empty() {
+        feed().ram.recycle(chunks);
+    }
+
+    if queued.is_empty() {
+        return None;
+    }
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1944,19 +2223,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let next = Vec::with_capacity(QUEUE_ROOM);
-        let mut feed = feed();
-        let queued = feed.drain(&UNFINISHED, next, number);
-        if queued.is_empty() {
-            return;
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+    let Some((queued, buffer)) = take_for_send(number) else {
+        return;
     };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued

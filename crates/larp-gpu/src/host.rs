@@ -6974,6 +6974,20 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
+    if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) || OVERLAP_QUEUED.load(Ordering::Acquire) {
+        let mut q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
+        if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) || q.draining || !q.items.is_empty() {
+            q.items.push_back(OverlapItem::Signal { fence, value });
+            OVERLAP_QUEUED.store(true, Ordering::Release);
+            drop(q);
+            OVERLAP_WAKE.notify_one();
+            return true;
+        }
+    }
+    late_signal_now(fence, value)
+}
+
+fn late_signal_now(fence: usize, value: u64) -> bool {
     let mut line = line();
     if line.line.is_empty() && !line.settling {
         return false;
@@ -7000,6 +7014,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    drain_overlap_queue();
     let (address, bytes) = wait.place();
     {
         let line = line();
@@ -7056,6 +7071,7 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    drain_overlap_queue();
     let Some(host) = host() else {
         return;
     };
@@ -7063,10 +7079,7 @@ pub(crate) fn settle_now(why: usize) {
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
     host.settle(&mut submitted, why);
-    if PRESENT_WAIT_TARGET.load(Ordering::Acquire) != 0 {
-        PRESENT_WAIT_TARGET.store(0, Ordering::Release);
-        crate::descriptor::flush_deferred_mirrors();
-    }
+    clear_present_wait_after_settle();
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -7106,40 +7119,221 @@ fn present_wait_mode() -> u8 {
     })
 }
 
-/// Submission watermark recorded at `Present` for `LARP_PRESENT_WAIT=3`.
-static PRESENT_WAIT_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether `LARP_PRESENT_WAIT=3` overlap deferral is currently active.
+static PRESENT_WAIT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Host GPU fence watermarks `[graphics, compute]` of the presented frame's last
+/// title submission (captured before `present_copy`, which reads no title descriptors).
+static PRESENT_WAIT_FENCES: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+/// Serializes `finish_present_wait` / `clear_present_wait_after_settle` access to
+/// `PRESENT_WAIT_EVENT` and watermark clearing.
+static PRESENT_WAIT_LOCK: Mutex<()> = Mutex::new(());
 
-/// True while `LARP_PRESENT_WAIT=3` has a presented frame still in flight on
-/// the GPU. Title-slot writes to `HostHeap` defer until the presented frame
-/// lands so frame `N+1`'s CPU setup cannot overwrite descriptors frame `N`
-/// is still reading on the GPU (#433).
-pub(crate) fn present_overlap_active() -> bool {
-    let target = PRESENT_WAIT_TARGET.load(Ordering::Acquire);
-    target != 0 && FINISHED.load(Ordering::Acquire) < target
+/// One deferred work item enqueued on the `LARP_PRESENT_WAIT=3` background submitter
+/// so the title's render thread never stalls inside `ExecuteCommandLists` #1 while
+/// waiting for frame `N`'s GPU title fences.
+enum OverlapItem {
+    Execute {
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        active: ActiveGuard,
+    },
+    Signal {
+        fence: usize,
+        value: u64,
+    },
 }
 
-/// Waits for any pending `LARP_PRESENT_WAIT=3` presented frame to land,
-/// clears the overlap watermark, and flushes all deferred `HostHeap`
-/// title-slot writes before frame `N+1` mutates GPU buffers or descriptors.
-fn finish_present_wait() {
-    let wait_for = PRESENT_WAIT_TARGET.load(Ordering::Acquire);
-    if wait_for == 0 {
+// SAFETY: `Detached` lists hold free-threaded D3D12 COM objects (`IUnknown`),
+// identical to `Flight` stored in `LINE`.
+unsafe impl Send for OverlapItem {}
+
+struct OverlapQueue {
+    items: std::collections::VecDeque<OverlapItem>,
+    draining: bool,
+}
+
+/// Fast-path indicator: true while `OVERLAP_QUEUE` holds items or the background
+/// submitter is actively draining them.
+static OVERLAP_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERLAP_QUEUE: OnceLock<Mutex<OverlapQueue>> = OnceLock::new();
+static OVERLAP_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static OVERLAP_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn overlap_queue() -> &'static Mutex<OverlapQueue> {
+    OVERLAP_QUEUE.get_or_init(|| {
+        Mutex::new(OverlapQueue { items: std::collections::VecDeque::new(), draining: false })
+    })
+}
+
+fn overlap_submitter_ensure() {
+    static SPAWNED: OnceLock<()> = OnceLock::new();
+    SPAWNED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-present-submit".into())
+            .spawn(overlap_submitter_main);
+    });
+}
+
+/// Background worker for `LARP_PRESENT_WAIT=3`: waits on frame `N`'s GPU title
+/// fences (before `present_copy`), flushes deferred `HostHeap` title-slot mirrors,
+/// and submits all queued `ExecuteCommandLists` / `Signal` calls of frame `N+1` in
+/// strict FIFO order while the title's render thread records Phase 2 unblocked.
+fn overlap_submitter_main() {
+    loop {
+        let item = {
+            let mut q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) {
+                    q.draining = true;
+                    break None;
+                }
+                if let Some(item) = q.items.pop_front() {
+                    q.draining = true;
+                    break Some(item);
+                }
+                if q.draining {
+                    q.draining = false;
+                    OVERLAP_QUEUED.store(false, Ordering::Release);
+                    OVERLAP_DONE.notify_all();
+                }
+                q = OVERLAP_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        match item {
+            None => {
+                if let Some(host) = host() {
+                    finish_present_wait(host);
+                } else {
+                    PRESENT_WAIT_ACTIVE.store(false, Ordering::Release);
+                }
+            }
+            Some(OverlapItem::Execute { lists, order, queue, after, active }) => {
+                if let Some(host) = host() {
+                    host.execute_late_now(lists, order, queue, after, Some(active));
+                } else {
+                    crate::list::recycle(lists, &order);
+                }
+            }
+            Some(OverlapItem::Signal { fence, value }) => {
+                if !late_signal_now(fence, value) {
+                    crate::fence::set(fence as crate::object::This, value);
+                }
+            }
+        }
+    }
+}
+
+/// Waits until all submissions and signals queued on the `LARP_PRESENT_WAIT=3`
+/// background submitter have been submitted into `LINE`. Must never be called
+/// while holding `Host::submitted` or `LINE`.
+fn drain_overlap_queue() {
+    if !OVERLAP_QUEUED.load(Ordering::Acquire) {
         return;
     }
-    if FINISHED.load(Ordering::Acquire) < wait_for {
-        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= wait_for);
+    let mut q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
+    while q.draining || !q.items.is_empty() {
+        q = OVERLAP_DONE.wait(q).unwrap_or_else(|e| e.into_inner());
     }
-    // Clear the watermark only after `wait_for` has landed, then flush every
-    // title-slot mirror deferred during the overlap window. Any concurrent
-    // `defer_slot` checks `present_overlap_active()` under `HostHeap::deferred`
-    // so nothing can be stranded between clearing the watermark and draining.
-    PRESENT_WAIT_TARGET.store(0, Ordering::Release);
+}
+
+fn present_wait_event() -> Option<HANDLE> {
+    static EV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let raw = *EV.get_or_init(|| {
+        // SAFETY: unnamed auto-reset Win32 event kept alive for the process lifetime.
+        unsafe { CreateEventW(None, false, false, None) }
+            .map(|h| h.0 as usize)
+            .unwrap_or(0)
+    });
+    (raw != 0).then(|| HANDLE(raw as *mut std::ffi::c_void))
+}
+
+/// Clears any pending `LARP_PRESENT_WAIT=3` state after the GPU has already settled
+/// and flushes deferred `HostHeap` title-slot mirrors.
+fn clear_present_wait_after_settle() {
+    if !PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = PRESENT_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if PRESENT_WAIT_ACTIVE.swap(false, Ordering::AcqRel) {
+        PRESENT_WAIT_FENCES[0].store(0, Ordering::Release);
+        PRESENT_WAIT_FENCES[1].store(0, Ordering::Release);
+        crate::descriptor::flush_deferred_mirrors();
+    }
+}
+
+/// True while `LARP_PRESENT_WAIT=3` has a presented frame still in flight on
+/// the GPU. Title-slot writes to `HostHeap` defer until `finish_present_wait`
+/// clears the overlap flag and flushes them (#433).
+pub(crate) fn present_overlap_active() -> bool {
+    PRESENT_WAIT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Waits directly on the presented frame's last title GPU fences (before
+/// `present_copy` and without waiting on the landing thread), clears the overlap
+/// flag, and flushes all deferred `HostHeap` title-slot mirrors before frame `N+1`
+/// mutates GPU buffers or descriptors.
+fn finish_present_wait(host: &Host) {
+    if !PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = PRESENT_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let targets = [
+        PRESENT_WAIT_FENCES[0].load(Ordering::Acquire),
+        PRESENT_WAIT_FENCES[1].load(Ordering::Acquire),
+    ];
+    let waiting = std::time::Instant::now();
+    let mut waited = false;
+    for (q, target) in targets.into_iter().enumerate() {
+        if target == 0 {
+            continue;
+        }
+        // SAFETY: plain fence completion query and event wait on our own fence + event.
+        if unsafe { host.fences[q].GetCompletedValue() } < target {
+            waited = true;
+            let was_working = working(false);
+            let _zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
+            let _noted = crate::stall::doing(crate::stall::Doing::LineWait, WHY_SYNC as u64);
+            if let Some(ev) = present_wait_event()
+                && unsafe { host.fences[q].SetEventOnCompletion(target, ev) }.is_ok()
+            {
+                wait_card(ev, "present wait (previous frame title GPU fence)");
+            } else {
+                while unsafe { host.fences[q].GetCompletedValue() } < target {
+                    std::thread::yield_now();
+                }
+            }
+            working(was_working);
+        }
+    }
+    if waited {
+        stood(waiting);
+        let us = waiting.elapsed().as_micros() as u64;
+        LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+        LATE_WAITED[WHY_SYNC.min(10)].fetch_add(us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    }
+    // Clear the flag only after the previous frame's title fences have completed,
+    // then flush every title-slot mirror deferred during the overlap window. Any
+    // concurrent `defer_slot` checks `present_overlap_active()` under
+    // `HostHeap::deferred` so nothing can be stranded between clearing and draining.
+    PRESENT_WAIT_FENCES[0].store(0, Ordering::Release);
+    PRESENT_WAIT_FENCES[1].store(0, Ordering::Release);
+    PRESENT_WAIT_ACTIVE.store(false, Ordering::Release);
     crate::descriptor::flush_deferred_mirrors();
 }
 
-/// Applies `LARP_PRESENT_WAIT` right after a frame is presented (`flown == 0`
-/// takes the highest flight currently queued in `LINE`, used by the FG path).
-fn after_present_wait(flown: u64) {
+/// Applies `LARP_PRESENT_WAIT` right after a frame is presented.
+/// `title_fences` holds `[graphics, compute]` fence values signalled before
+/// `present_copy`; `flown` is the present-copy flight number (0 on the FG path).
+fn after_present_wait(host: &Host, title_fences: [u64; 2], flown: u64) {
     if !late() {
         return;
     }
@@ -7147,30 +7341,39 @@ fn after_present_wait(flown: u64) {
     if mode == 0 {
         return;
     }
-    let target = if flown != 0 {
-        flown
-    } else {
-        line()
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(f) => Some(f.number),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    };
-    if target == 0 {
-        return;
-    }
     if mode == 1 {
-        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= target);
-    } else if mode == 3 {
-        if PRESENT_WAIT_TARGET.load(Ordering::Acquire) != 0 {
-            finish_present_wait();
+        let target = if flown != 0 {
+            flown
+        } else {
+            line()
+                .line
+                .iter()
+                .filter_map(|item| match item {
+                    Late::Run(f) => Some(f.number),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        if target != 0 {
+            relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= target);
         }
-        if FINISHED.load(Ordering::Acquire) < target {
-            PRESENT_WAIT_TARGET.store(target, Ordering::Release);
+    } else if mode == 3 {
+        if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) {
+            finish_present_wait(host);
+        }
+        let need_wait = title_fences.into_iter().enumerate().any(|(q, tgt)| {
+            // SAFETY: plain fence query on our own fence.
+            tgt != 0 && unsafe { host.fences[q].GetCompletedValue() } < tgt
+        });
+        if need_wait {
+            overlap_submitter_ensure();
+            let _q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
+            PRESENT_WAIT_FENCES[0].store(title_fences[0], Ordering::Release);
+            PRESENT_WAIT_FENCES[1].store(title_fences[1], Ordering::Release);
+            PRESENT_WAIT_ACTIVE.store(true, Ordering::Release);
+            drop(_q);
+            OVERLAP_WAKE.notify_one();
         }
     }
 }
@@ -10445,7 +10648,8 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        drain_overlap_queue();
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None);
     }
 
     /// Frame generation reads its input copies on the graphics queue, but
@@ -10940,12 +11144,40 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) || OVERLAP_QUEUED.load(Ordering::Acquire) {
+            let active = enter_submit_guard();
+            let mut q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
+            if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) || q.draining || !q.items.is_empty() {
+                let was_idle = q.items.is_empty() && !q.draining;
+                q.items.push_back(OverlapItem::Execute { lists, order, queue, after, active });
+                OVERLAP_QUEUED.store(true, Ordering::Release);
+                drop(q);
+                if was_idle {
+                    OVERLAP_WAKE.notify_one();
+                }
+                return;
+            }
+            drop(q);
+            self.execute_late_now(lists, order, queue, after, Some(active));
+            return;
+        }
+        self.execute_late_now(lists, order, queue, after, None);
+    }
+
+    fn execute_late_now(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        active: Option<ActiveGuard>,
+    ) {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, after, active)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -11032,6 +11264,7 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        drain_overlap_queue();
         late_threads();
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -11136,8 +11369,9 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        active: Option<ActiveGuard>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let active = enter_submit_guard();
+        let active = active.unwrap_or_else(enter_submit_guard);
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11170,9 +11404,9 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-            finish_present_wait();
+            clear_present_wait_after_settle();
         } else {
-            finish_present_wait();
+            finish_present_wait(self);
             if let Some(why) = late_blocked(runs) {
                 if why == WHY_READ {
                     #[cfg(feature = "diagnostics")]
@@ -17303,6 +17537,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        drain_overlap_queue();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17418,10 +17653,14 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        let title_fences = [
+            self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+            self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+        ];
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
-            after_present_wait(0);
+            after_present_wait(self, title_fences, 0);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -17552,7 +17791,7 @@ impl Host {
                 }
             }
             if flown != 0 {
-                after_present_wait(flown);
+                after_present_wait(self, title_fences, flown);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

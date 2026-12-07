@@ -10407,7 +10407,7 @@ impl Host {
                     }
                 }
             }
-            list.run_deferred(&mut batch);
+            let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -10426,7 +10426,7 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if !own && list.is_title() && list.untouched() {
+            } else if !own && list.is_title() && !had_deferred && list.untouched_non_deferred() {
                 // Only skip empty title-owned command lists (never internal layer
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
@@ -11816,9 +11816,10 @@ impl HostList {
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
-    /// of a texture or buffer, no bottom-of-pipe write. State set on the list does not count.
+    /// of a texture or buffer, no occlusion query, no bottom-of-pipe write.
+    /// State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
-        if self.has_barrier.load(Ordering::Relaxed) {
+        if self.has_barrier.load(Ordering::Relaxed) || self.queries.has_work() {
             return false;
         }
         {
@@ -11835,6 +11836,16 @@ impl HostList {
             {
                 return false;
             }
+        }
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Non-deferred portion of [`HostList::untouched`], used in [`Host::submit`]
+    /// alongside the `had_deferred` result of [`HostList::run_deferred`] to avoid
+    /// re-locking `self.deferred` after `at_close.run(false)`.
+    fn untouched_non_deferred(&self) -> bool {
+        if self.has_barrier.load(Ordering::Relaxed) || self.queries.has_work() {
+            return false;
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -12599,14 +12610,26 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    /// Runs deferred host steps on this list and returns whether `deferred`
+    /// contained any queued work (checked before `at_close.run(false)` clears
+    /// close-time fills).
+    fn run_deferred(&self, batch: &mut Batch) -> bool {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
+        let had_deferred = {
             let mut deferred = self.deferred();
+            let had_work = !(deferred.copies.is_empty()
+                && deferred.uploads.is_empty()
+                && deferred.kept.is_empty()
+                && deferred.copies_held.is_empty()
+                && deferred.held.is_empty()
+                && deferred.textures.is_empty()
+                && deferred.writes.is_empty()
+                && deferred.backs.is_empty()
+                && deferred.at_close.is_empty());
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
             deferred.at_close.run(false);
@@ -12621,13 +12644,17 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-        }
+            had_work
+        };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if !had_deferred {
+            return false;
+        }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -12822,6 +12849,7 @@ impl HostList {
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        had_deferred
     }
 }
 

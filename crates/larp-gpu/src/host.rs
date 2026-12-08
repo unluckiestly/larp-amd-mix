@@ -7056,7 +7056,10 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) || OVERLAP_QUEUED.load(Ordering::Acquire) {
         let mut q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
         if PRESENT_WAIT_ACTIVE.load(Ordering::Acquire) || q.draining || !q.items.is_empty() {
-            q.items.push_back(OverlapItem::Signal { fence, value });
+            q.items.push_back(OverlapItem::Signal {
+                fence: crate::fence::FenceRef::retain(fence),
+                value,
+            });
             OVERLAP_QUEUED.store(true, Ordering::Release);
             drop(q);
             OVERLAP_WAKE.notify_one();
@@ -7066,7 +7069,7 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     late_signal_now(fence, value)
 }
 
-fn late_signal_now(fence: usize, value: u64) -> bool {
+fn late_signal_now(fence: crate::object::This, value: u64) -> bool {
     let mut line = line();
     if !line.push_signal(fence, value) {
         return false;
@@ -7292,7 +7295,7 @@ enum OverlapItem {
         active: ActiveGuard,
     },
     Signal {
-        fence: usize,
+        fence: crate::fence::FenceRef,
         value: u64,
     },
 }
@@ -7378,8 +7381,8 @@ fn overlap_submitter_main() {
                 }
             }
             Some(OverlapItem::Signal { fence, value }) => {
-                if !late_signal_now(fence, value) {
-                    crate::fence::set(fence as crate::object::This, value);
+                if !late_signal_now(fence.as_this(), value) {
+                    settle_late_signal(fence, value);
                 }
             }
         }

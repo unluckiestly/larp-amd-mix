@@ -3,19 +3,26 @@
 //! goes to the host GPU queue as soon as it is prepared while the CPU prepares
 //! the next group in parallel.
 //!
+//! Planning and all groups execute under a single `host.submitted` lock hold so
+//! no other submission path (`drain_held`, `execute_own`, `watch_values`, or the
+//! other queue) can interleave between groups or invalidate the `LINE` snapshot.
+//!
 //! A cut between `lists[..j]` and `lists[j..]` is taken only when the suffix
 //! cannot invalidate or depend on the prefix's preparation:
 //! - No `Step::Run` (arbitrary title memory write) in the suffix;
-//! - No title buffer copy (`Step::Copy`) in the suffix overlapping any range
-//!   read by the prefix;
-//! - No read in the suffix overlapping any write (GPU write, readback, or
-//!   in-flight card copy) produced by the prefix (with same-copy refreshes
-//!   distinguished via `touches_other`).
+//! - No title buffer copy (`Step::Copy`) in the suffix overlapping any
+//!   `watch::PAGE`-aligned range read by the prefix;
+//! - No read in the suffix overlapping any `watch::PAGE`-aligned write (GPU
+//!   write, readback, or in-flight card copy) produced by the prefix (with
+//!   same-copy refreshes distinguished via `touches_other`);
+//! - No non-carded `Shadow` refreshed in both the prefix and the suffix
+//!   (preventing write-after-read into host-readable shadow memory while the
+//!   prefix is still executing on the GPU).
 
 use crate::object::This;
 
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
-/// weight, balancing CPU/GPU overlap against per-group `heap_scatter` overhead).
+/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
 const PARTS: usize = 2;
 /// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
@@ -27,17 +34,31 @@ const K_COPY: u8 = 1;
 const K_FILL: u8 = 2;
 const K_HOST: u8 = 3;
 
+/// Aligns `[from, to)` outward to `crate::watch::PAGE` (64 KiB) boundaries so
+/// overlap checks match the page granularity of `watch` / `Shadow::copy_stale`.
+#[inline]
+fn page_align(from: usize, to: usize) -> (usize, usize) {
+    let page = crate::watch::PAGE;
+    let mask = page - 1;
+    let a = from & !mask;
+    let b = to.saturating_add(mask) & !mask;
+    (a, b.max(a))
+}
+
 #[derive(Default)]
 struct Summary {
     weight: u64,
     /// A step that may write title memory anywhere (`Step::Run`).
     run: bool,
-    /// What its steps read: `(copy_ptr for Refresh/Exact else 0, from, to, kind)`.
+    /// What its steps read: `(copy_ptr for Refresh/Exact else 0, from, to, kind)` (page-aligned).
     reads: Vec<(usize, usize, usize, u8)>,
-    /// What it writes for later preparation to see: `(owner_copy_ptr else 0, from, to)`.
+    /// What it writes for later preparation to see: `(owner_copy_ptr else 0, from, to)` (page-aligned).
     writes: Vec<(usize, usize, usize)>,
-    /// Title memory ranges its buffer copies write: `(from, to)`.
+    /// Title memory ranges its buffer copies write: `(from, to)` (page-aligned).
     title_writes: Vec<(usize, usize)>,
+    /// Non-carded `Shadow` pointers refreshed in this list (cannot be refreshed
+    /// again in a later group while the earlier group is still reading them).
+    non_carded_refreshes: Vec<usize>,
 }
 
 fn summary(
@@ -54,35 +75,49 @@ fn summary(
             match step {
                 &Step::Copy(dst, src, len, _) => {
                     s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_COPY));
-                    s.reads.push((0, dst, dst + len, K_COPY));
-                    s.title_writes.push((dst, dst + len));
+                    let src_end = src.saturating_add(len);
+                    let dst_end = dst.saturating_add(len);
+                    let (sa, sb) = page_align(src, src_end);
+                    let (da, db) = page_align(dst, dst_end);
+                    s.reads.push((0, sa, sb, K_COPY));
+                    s.reads.push((0, da, db, K_COPY));
+                    s.title_writes.push((da, db));
                     if let Some((w, _)) = line
-                        && (super::touches(w, src, src + len) || super::touches(w, dst, dst + len))
+                        && (super::touches(w, src, src_end) || super::touches(w, dst, dst_end))
                     {
-                        s.writes.push((0, dst, dst + len));
+                        s.writes.push((0, da, db));
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
                     s.weight += (len >> 16) as u64;
-                    s.reads.push((0, src, src + len, K_FILL));
+                    let (sa, sb) = page_align(src, src.saturating_add(len));
+                    s.reads.push((0, sa, sb, K_FILL));
                 }
-                &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
+                &Step::HostRead(src, len, _) => {
+                    let (sa, sb) = page_align(src, src.saturating_add(len));
+                    s.reads.push((0, sa, sb, K_HOST));
+                }
                 Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
-                    let (from, to) = (*address, *address + *len);
+                    let (from, to) = (*address, address.saturating_add(*len));
+                    let (pa, pb) = page_align(from, to);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
-                    s.reads.push((mine, from, to, K_REFRESH));
+                    s.reads.push((mine, pa, pb, K_REFRESH));
+                    if !copy.carded() && !s.non_carded_refreshes.contains(&mine) {
+                        s.non_carded_refreshes.push(mine);
+                    }
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
                         && super::touches_other(w, by, mine, from, to)
                     {
                         for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
+                            let (oa, ob) = page_align(a.max(from), b.min(to));
+                            s.writes.push((o, oa, ob));
                         }
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
-                    s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
+                    let (wa, wb) = page_align(*address, address.saturating_add(*len));
+                    s.writes.push((std::sync::Arc::as_ptr(copy) as usize, wa, wb));
                 }
                 Step::Run(_) => s.run = true,
                 Step::Host(_) => {}
@@ -91,7 +126,8 @@ fn summary(
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
             if row > 0 && rows > 0 {
                 let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                s.writes.push((0, at, at.saturating_add(span)));
+                let (ba, bb) = page_align(at, at.saturating_add(span));
+                s.writes.push((0, ba, bb));
             }
         }
     }
@@ -103,6 +139,7 @@ struct Prefix {
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
+    non_carded_refreshes: Vec<usize>,
 }
 
 impl Prefix {
@@ -110,12 +147,25 @@ impl Prefix {
         super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
         super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
+        for &copy in &s.non_carded_refreshes {
+            if !self.non_carded_refreshes.contains(&copy) {
+                self.non_carded_refreshes.push(copy);
+            }
+        }
     }
 }
 
 /// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
 fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     if rest.iter().any(|s| s.run) {
+        return false;
+    }
+    if !p.non_carded_refreshes.is_empty()
+        && rest
+            .iter()
+            .flat_map(|s| s.non_carded_refreshes.iter())
+            .any(|copy| p.non_carded_refreshes.contains(copy))
+    {
         return false;
     }
     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
@@ -177,9 +227,25 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 }
 
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
-/// through `Host::execute_late` as soon as it is prepared.
+/// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+    // When `LARP_PRESENT_WAIT=3` has a presented frame in flight or queued
+    // overlap work, route through `execute_late` so FIFO submission ordering
+    // with `OVERLAP_QUEUE` is preserved and `host.submitted` is never locked
+    // ahead of pending overlap items.
+    if super::present_overlap_active() || super::overlap_queued() {
+        let (taken, order) = crate::list::detach(lists);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    super::drain_overlap_queue();
+    if super::present_overlap_active() || super::overlap_queued() {
+        let (taken, order) = crate::list::detach(lists);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
     let n = lists.len();
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     let bounds = if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         vec![0, n]
     } else {
@@ -193,13 +259,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     };
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        host.execute_late(taken, order, queue, [0; 2]);
+        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2], None);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, plan_bounds};
+    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
@@ -219,24 +285,36 @@ mod tests {
         sums[7].run = true;
         assert_eq!(plan_bounds(&sums), vec![0, 8]);
 
-        // Suffix title write overlapping prefix read blocks the cut.
+        // Suffix title write overlapping prefix read (even on different bytes
+        // within the same 64 KiB watch::PAGE) blocks the cut.
         let mut sums2: Vec<Summary> = (0..4)
             .map(|_| Summary { weight: 32, ..Default::default() })
             .collect();
-        sums2[0].reads.push((0, 0x1000, 0x2000, K_COPY));
-        sums2[3].title_writes.push((0x1800, 0x2800));
+        let (ra, rb) = page_align(0x10_0000, 0x10_0100);
+        let (wa, wb) = page_align(0x10_8000, 0x10_8100);
+        sums2[0].reads.push((0, ra, rb, K_COPY));
+        sums2[3].title_writes.push((wa, wb));
         assert_eq!(plan_bounds(&sums2), vec![0, 4]);
 
         // Suffix refresh of another copy overlapping prefix GPU write blocks cut,
-        // while same-copy refresh allows cut.
+        // while same-copy refresh (carded) allows cut.
         let mut sums3: Vec<Summary> = (0..4)
             .map(|_| Summary { weight: 32, ..Default::default() })
             .collect();
-        sums3[0].writes.push((0xAAA, 0x4000, 0x5000));
-        sums3[3].reads.push((0xBBB, 0x4000, 0x5000, K_REFRESH));
+        sums3[0].writes.push((0xAAA, 0x40000, 0x50000));
+        sums3[3].reads.push((0xBBB, 0x40000, 0x50000, K_REFRESH));
         assert_eq!(plan_bounds(&sums3), vec![0, 4]);
 
         sums3[3].reads[0].0 = 0xAAA;
         assert!(plan_bounds(&sums3).len() > 2);
+
+        // Non-carded shadow refreshed in both prefix and suffix blocks the cut
+        // (prevents WAR into host-readable shadow memory while prefix runs on GPU).
+        let mut sums4: Vec<Summary> = (0..4)
+            .map(|_| Summary { weight: 32, ..Default::default() })
+            .collect();
+        sums4[0].non_carded_refreshes.push(0xCCC);
+        sums4[3].non_carded_refreshes.push(0xCCC);
+        assert_eq!(plan_bounds(&sums4), vec![0, 4]);
     }
 }

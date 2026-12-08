@@ -857,6 +857,7 @@ impl Shader {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -867,6 +868,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;

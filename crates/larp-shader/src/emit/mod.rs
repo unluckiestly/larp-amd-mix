@@ -125,7 +125,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia,
+    host_max_wave, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -263,9 +263,9 @@ pub fn uniform_loads() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
-///   128 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
-///   calls into wide loads.
+///   over the blocks above it, 128 coalescing contiguous raw SRV loads
+///   and cooperative wave scans, 256 raw SRV load reuse across write-free
+///   dominated blocks.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

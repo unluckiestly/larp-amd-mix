@@ -2579,13 +2579,6 @@ fn warm_bad_disabled() -> bool {
     std::env::var("LARP_WARM_BAD").is_ok_and(|v| v.trim() == "0")
 }
 
-/// Whether the host GPU is an AMD card (read-only use of the existing host
-/// detector; `host.rs` is untouched by this lane).
-fn amd_host() -> bool {
-    static AMD: OnceLock<bool> = OnceLock::new();
-    *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
-}
-
 /// What a warm-bad entry depends on besides the title: the translator with
 /// its settings, the crate build, the host vendor and its driver's version.
 /// A translator or driver update retries guarded pipelines automatically;

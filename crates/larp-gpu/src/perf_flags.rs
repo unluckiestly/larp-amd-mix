@@ -88,6 +88,58 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Emit targeted `D3D12_BUFFER_BARRIER` entries for title `GROUP_BUFFER`
+/// records that resolve into the fed graphics heap instead of widening them
+/// to `D3D12_GLOBAL_BARRIER` (`LARP_BUFFER_BARRIERS`, default ON).
+#[inline]
+pub(crate) fn opt_buffer_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_BUFFER_BARRIERS",
+        "targeted D3D12_BUFFER_BARRIER for fed-heap buffer barriers",
+    )
+}
+
+/// Sanitize depth-only access/sync bits on the colour-twin global barrier so
+/// depth-twin transitions do not fall back to `[ACCESS_COMMON, ACCESS_COMMON]`
+/// (`LARP_TWIN_BARRIERS`, default ON).
+#[inline]
+pub(crate) fn opt_twin_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_TWIN_BARRIERS",
+        "avoid ACCESS_COMMON fallback on depth-twin global barriers",
+    )
+}
+
+/// Back the fed graphics heap with a ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` heap
+/// so CPU announcements write directly to VRAM instead of staging through
+/// `copy_queue` (`LARP_HEAP_GPU_UPLOAD`, default ON).
+#[inline]
+pub(crate) fn opt_heap_gpu_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_HEAP_GPU_UPLOAD",
+        "ReBAR GPU_UPLOAD direct VRAM writes for fed graphics heap",
+    )
+}
+
+/// Back uploaded buffer objects (`Shadow::uploaded_copy`) with ReBAR
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` buffers (up to a bounded VRAM budget) so
+/// writes bypass staging and `copy_queue` (`LARP_BUFOBJ_GPU_UPLOAD`, default ON).
+#[inline]
+pub(crate) fn opt_bufobj_gpu_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_BUFOBJ_GPU_UPLOAD",
+        "ReBAR GPU_UPLOAD direct VRAM writes for buffer objects",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

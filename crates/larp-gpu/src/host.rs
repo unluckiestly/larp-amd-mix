@@ -7184,6 +7184,15 @@ fn overlap_submitter_ensure() {
 /// and submits all queued `ExecuteCommandLists` / `Signal` calls of frame `N+1` in
 /// strict FIFO order while the title's render thread records Phase 2 unblocked.
 fn overlap_submitter_main() {
+    // Schedule immediately when frame N's title GPU fences complete so frame N+1
+    // starts executing with minimal wake-up gap after `present_copy`.
+    // SAFETY: plain thread-priority adjustment for this worker thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     loop {
         let item = {
             let mut q = overlap_queue().lock().unwrap_or_else(|e| e.into_inner());
@@ -7263,6 +7272,7 @@ fn clear_present_wait_after_settle() {
         PRESENT_WAIT_FENCES[0].store(0, Ordering::Release);
         PRESENT_WAIT_FENCES[1].store(0, Ordering::Release);
         crate::descriptor::flush_deferred_mirrors();
+        crate::heapfeed::flush_direct();
     }
 }
 
@@ -7328,6 +7338,7 @@ fn finish_present_wait(host: &Host) {
     PRESENT_WAIT_FENCES[1].store(0, Ordering::Release);
     PRESENT_WAIT_ACTIVE.store(false, Ordering::Release);
     crate::descriptor::flush_deferred_mirrors();
+    crate::heapfeed::flush_direct();
 }
 
 /// Applies `LARP_PRESENT_WAIT` right after a frame is presented.
@@ -11825,6 +11836,10 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
+                // Ensure all CPU direct GPU_UPLOAD writes into VRAM have completed
+                // and flushed WC buffers before the GPU starts executing these lists.
+                crate::heapfeed::sync_direct();
+                crate::shadow::sync_direct_uploads();
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -11908,6 +11923,10 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
+        // Ensure all CPU direct GPU_UPLOAD writes into VRAM have completed
+        // and flushed WC buffers before the synchronous GPU execution begins.
+        crate::heapfeed::sync_direct();
+        crate::shadow::sync_direct_uploads();
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
         for (i, group) in groups.iter().enumerate() {
@@ -18609,6 +18628,77 @@ impl Host {
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     /// The heap is counted in `pool` (`crate::hostmem`).
+    /// Whether the adapter supports native D3D12 `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// heaps (ReBAR / large BAR CPU-visible VRAM).
+    pub(crate) fn gpu_upload_heap_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
+    /// As [`Host::uav_buffer_in_heap`], but backed by a native ReBAR
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` heap with the primary placed buffer
+    /// persistently mapped for direct CPU write-combined writes straight into
+    /// VRAM (preserving [`Host::uav_buffer_from`] placed element-grid aliasing).
+    /// Returns `None` if `GPU_UPLOAD` is unsupported or creation/mapping fails,
+    /// allowing the caller to fall back cleanly to [`Host::uav_buffer_in_heap`].
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.gpu_upload_heap_supported() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation of a GPU_UPLOAD heap for buffers.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.and_then(|()| heap.ok_or_else(windows::core::Error::empty)) {
+            Ok(heap) => heap,
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no GPU_UPLOAD heap for an unordered-access buffer; falling back to DEFAULT");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, lead, size) else {
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: persistent CPU write-combined mapping of a placed buffer in a GPU_UPLOAD heap.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: could not map placed GPU_UPLOAD buffer; falling back to DEFAULT");
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, over a GPU_UPLOAD heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);

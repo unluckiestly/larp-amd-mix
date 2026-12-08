@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
@@ -204,6 +205,61 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Persistent CPU write-combined mapping of the card buffer when backed by
+    /// ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` (null on the legacy `DEFAULT` + copy-queue path).
+    mapped: *mut u8,
+}
+
+// SAFETY: `mapped` points into a persistently mapped `D3D12_HEAP_TYPE_GPU_UPLOAD`
+// buffer kept alive for the process lifetime by `FED`.
+unsafe impl Send for Heap {}
+
+/// Whether the fed graphics heap is backed by direct ReBAR `GPU_UPLOAD` VRAM.
+static DIRECT_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free tracker of in-flight unlocked direct WC writes into `Heap::mapped`.
+/// Each non-zero slot packs `(from_off as u64) | ((to_off as u64) << 32)` (offsets
+/// within the fed heap, always `< u32::MAX` and `to_off > from_off >= 0`).
+const DIRECT_SLOTS: usize = 32;
+static DIRECT_ACTIVE: [AtomicU64; DIRECT_SLOTS] = [const { AtomicU64::new(0) }; DIRECT_SLOTS];
+
+/// Checks whether `[from_off, to_off)` overlaps any in-flight direct WC write
+/// and claims a free slot in [`DIRECT_ACTIVE`]. Must be called under [`FEED`].
+/// If an overlap is present or all slots are busy, waits for [`UNFINISHED`] to
+/// drain before claiming slot 0 so overlapping announcements preserve strict order.
+fn claim_direct_slot(from_off: usize, to_off: usize) -> usize {
+    let f = from_off as u64;
+    let t = to_off as u64;
+    let packed = f | (t << 32);
+    if UNFINISHED.0.load(Ordering::Acquire) != 0 {
+        let mut free: Option<usize> = None;
+        let mut overlaps = false;
+        for (idx, slot) in DIRECT_ACTIVE.iter().enumerate() {
+            let v = slot.load(Ordering::Acquire);
+            if v == 0 {
+                if free.is_none() {
+                    free = Some(idx);
+                }
+            } else {
+                let sf = v & 0xFFFF_FFFF;
+                let st = v >> 32;
+                if sf < t && st > f {
+                    overlaps = true;
+                    break;
+                }
+            }
+        }
+        if overlaps || free.is_none() {
+            UNFINISHED.wait();
+            DIRECT_ACTIVE[0].store(packed, Ordering::Release);
+            return 0;
+        }
+        let idx = free.unwrap();
+        DIRECT_ACTIVE[idx].store(packed, Ordering::Release);
+        return idx;
+    }
+    DIRECT_ACTIVE[0].store(packed, Ordering::Release);
+    0
 }
 
 /// What the feed holds, under one lock: an announcement cuts its upload
@@ -466,6 +522,7 @@ static UNFINISHED: Unfinished = Unfinished::new();
 struct Taking<'a> {
     owed: Owed,
     counted: &'a Unfinished,
+    direct_slot: Option<usize>,
 }
 
 impl Taking<'_> {
@@ -482,6 +539,9 @@ impl Taking<'_> {
 
 impl Drop for Taking<'_> {
     fn drop(&mut self) {
+        if let Some(slot) = self.direct_slot {
+            DIRECT_ACTIVE[slot].store(0, Ordering::Release);
+        }
         // Each ending is published to the wait that reads 0, not only the
         // last: the count changes by read-modify-writes alone, which carry
         // every release on to it.
@@ -496,9 +556,15 @@ impl Unfinished {
 
     /// `owed` is taken with the lock let go. `_locked`: what the lock
     /// protects, so that this is asked under it.
+    #[cfg(test)]
     fn begin(&self, _locked: &mut Feed, owed: Owed) -> Taking<'_> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Taking { owed, counted: self }
+        Taking { owed, counted: self, direct_slot: None }
+    }
+
+    fn begin_direct(&self, _locked: &mut Feed, owed: Owed, direct_slot: Option<usize>) -> Taking<'_> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Taking { owed, counted: self, direct_slot }
     }
 
     /// Returns once every taking begun has ended, its bytes visible here.
@@ -651,6 +717,41 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped = shadow.direct();
+    if !mapped.is_null() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            let mut model = vec![0u8; end - start];
+            take(start, model.as_mut_ptr(), end - start);
+            // SAFETY: `mapped` is persistently mapped GPU_UPLOAD VRAM of `end - start` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), mapped, end - start) };
+            feed.model = Some(model);
+            tracing::debug!(
+                "the fed graphics heap's check (LARP_HEAP_CHECK=1): title memory against what went up, at each flip and at \
+                 each list's submission over the ranges its binds read"
+            );
+        } else {
+            take(start, mapped, end - start);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        take(start, mapped, end - start);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
+        DIRECT_MODE.store(true, Ordering::Release);
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one GPU_UPLOAD buffer in the card's memory (ReBAR), written \
+             directly by CPU without copy_queue (LARP_HEAP_GPU_UPLOAD=1)"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -694,7 +795,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped: std::ptr::null_mut() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -746,6 +847,19 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     let start = RANGE[0].load(Ordering::Acquire);
     let fed = FED.get()?;
     Some((fed.buffer.clone(), start, end - start))
+}
+
+/// Borrowed raw `ID3D12Resource*` of the fed graphics heap (alive for the process
+/// lifetime via [`FED`]), with `(start, bytes)`. Zero COM AddRef/Release traffic
+/// for hot-path `D3D12_BUFFER_BARRIER` resolution in `crate::barriers`.
+pub(crate) fn card_buffer_raw() -> Option<(*mut core::ffi::c_void, u64, u64)> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Acquire);
+    let fed = FED.get()?;
+    Some((fed.buffer.as_raw(), start, end - start))
 }
 
 const OUTSIDE_INLINE: usize = 4;
@@ -890,11 +1004,13 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, from, to, mapped) = (heap.start, at.max(heap.start), end.min(heap.end), heap.mapped);
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         // The last range's bytes, taken with the lock let go.
         let mut owed: Option<Owed> = None;
+        // Claimed slot in `DIRECT_ACTIVE` when `owed` writes directly into `mapped`.
+        let mut direct_slot: Option<usize> = None;
         if from < to {
             // Nearly always whole: no allocation under the lock.
             let pieces = if feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
@@ -905,38 +1021,105 @@ pub fn written(address: usize, len: usize, event: Event) {
                 whole
             };
             let mut kept = 0;
-            #[cfg(feature = "diagnostics")]
-            let use_pending = coalesce_gap() > 0 && feed.model.is_none();
-            #[cfg(not(feature = "diagnostics"))]
-            let use_pending = coalesce_gap() > 0;
-            for (a, b) in pieces {
-                if use_pending {
-                    let bytes = feed.queue_pending(start, a, b);
-                    if let Some(before) = std::mem::replace(&mut owed, Some(bytes)) {
-                        before.take();
-                    }
-                    kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
-                    continue;
-                }
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(bytes) => {
-                        if let Some(before) = std::mem::replace(&mut owed, bytes) {
+            if !mapped.is_null() {
+                // ReBAR GPU_UPLOAD direct VRAM path:
+                // - While frame N is still on the GPU (`LARP_PRESENT_WAIT=3`) or while
+                //   overlap-deferred entries remain in `feed.pending`, stage into cached RAM
+                //   so frame N never sees frame N+1 mutations until `finish_present_wait` flushes.
+                // - Otherwise copy straight into persistently mapped VRAM (`mapped`), unlocked
+                //   for disjoint ranges via `DIRECT_ACTIVE` overlap tracking.
+                #[cfg(feature = "diagnostics")]
+                let has_model = feed.model.is_some();
+                #[cfg(not(feature = "diagnostics"))]
+                let has_model = false;
+                let defer_direct = !has_model
+                    && (crate::host::present_overlap_active() || !feed.pending.is_empty());
+                if defer_direct {
+                    for (a, b) in pieces {
+                        let bytes = feed.queue_pending(start, a, b);
+                        if let Some(before) = std::mem::replace(&mut owed, Some(bytes)) {
                             before.take();
                         }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                    }
+                } else {
+                    let unlocked = crate::perf_flags::opt_feed_unlocked();
+                    for (a, b) in pieces {
+                        let from_off = a - start;
+                        let to_off = b - start;
+                        // SAFETY: `[a, b) ⊆ [start, end)` so `[from_off, to_off)` lies inside `mapped`.
+                        let dst = unsafe { mapped.add(from_off) };
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                            UNFINISHED.wait();
+                            let beside = &mut model[from_off..to_off];
+                            take(a, beside.as_mut_ptr(), b - a);
+                            // SAFETY: `dst` is mapped GPU_UPLOAD VRAM, disjoint from `model`.
+                            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, b - a) };
                             follow.stated(a, b, event, model, start);
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            continue;
                         }
+                        if let Some(before) = owed.take() {
+                            // Earlier piece of a multi-piece split: drain any overlapping direct
+                            // writer and take under the lock before queuing the next piece.
+                            if let Some(slot) = direct_slot.take() {
+                                DIRECT_ACTIVE[slot].store(0, Ordering::Release);
+                            }
+                            UNFINISHED.wait();
+                            before.take();
+                        }
+                        if unlocked && to_off <= u32::MAX as usize {
+                            let slot = claim_direct_slot(from_off, to_off);
+                            direct_slot = Some(slot);
+                            owed = Some(Owed { src: a, dst, len: b - a });
+                        } else {
+                            UNFINISHED.wait();
+                            take(a, dst, b - a);
+                        }
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                let use_pending = coalesce_gap() > 0 && feed.model.is_none();
+                #[cfg(not(feature = "diagnostics"))]
+                let use_pending = coalesce_gap() > 0;
+                for (a, b) in pieces {
+                    if use_pending {
+                        let bytes = feed.queue_pending(start, a, b);
+                        if let Some(before) = std::mem::replace(&mut owed, Some(bytes)) {
+                            before.take();
+                        }
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                        continue;
+                    }
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(bytes) => {
+                            if let Some(before) = std::mem::replace(&mut owed, bytes) {
+                                before.take();
+                            }
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -953,9 +1136,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         if !crate::perf_flags::opt_feed_unlocked()
             && let Some(owed) = owed.take()
         {
+            if let Some(slot) = direct_slot.take() {
+                DIRECT_ACTIVE[slot].store(0, Ordering::Release);
+            }
             owed.take();
         }
-        let taking = owed.map(|owed| UNFINISHED.begin(&mut feed, owed));
+        let taking = owed.map(|owed| UNFINISHED.begin_direct(&mut feed, owed, direct_slot));
         drop(feed);
         if let Some(held) = held {
             count(HELD_NS, held.elapsed().as_nanos() as u64);
@@ -2022,14 +2208,65 @@ fn lie_line(frames: f64) {
 #[path = "heapfeed/taking_tests.rs"]
 mod taking_tests;
 
+/// Flushes any overlap-deferred fed-heap writes (`feed.pending`) directly into
+/// mapped ReBAR `GPU_UPLOAD` VRAM in exact arrival order. Called from
+/// `finish_present_wait` / `clear_present_wait_after_settle` right after
+/// `PRESENT_WAIT_ACTIVE` clears, and as a safety net from [`sync_direct`].
+pub(crate) fn flush_direct() {
+    if !DIRECT_MODE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut feed = feed();
+    UNFINISHED.wait();
+    if !feed.pending.is_empty()
+        && let Some(heap) = &feed.heap
+        && !heap.mapped.is_null()
+    {
+        let mapped = heap.mapped;
+        let pending = std::mem::take(&mut feed.pending);
+        let chunks = feed.ram.take_chunks();
+        for p in &pending {
+            let src = &chunks[p.chunk][p.off..p.off + p.len];
+            // SAFETY: `p.at + p.len` lies inside `mapped`, disjoint from cached RAM `src`,
+            // and `FEED` is held so no concurrent direct writer can race.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), mapped.add(p.at as usize), p.len);
+            }
+        }
+        feed.ram.recycle(chunks);
+        QUEUED.store(feed.queued.len(), Ordering::Release);
+    }
+    drop(feed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Ensures every in-flight direct ReBAR write into the fed graphics heap has
+/// finished and its CPU write-combining buffers are flushed to PCIe before
+/// `ExecuteCommandLists` runs on the GPU.
+pub(crate) fn sync_direct() {
+    if !DIRECT_MODE.load(Ordering::Acquire) {
+        return;
+    }
+    UNFINISHED.wait();
+    if QUEUED.load(Ordering::Acquire) != 0 {
+        flush_direct();
+    } else {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire) != 0
+    !DIRECT_MODE.load(Ordering::Acquire) && QUEUED.load(Ordering::Acquire) != 0
 }
 
 /// Number of fed-heap copies currently queued for the next send.
 pub(crate) fn queued_len() -> usize {
-    QUEUED.load(Ordering::Acquire)
+    if DIRECT_MODE.load(Ordering::Acquire) {
+        0
+    } else {
+        QUEUED.load(Ordering::Acquire)
+    }
 }
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by

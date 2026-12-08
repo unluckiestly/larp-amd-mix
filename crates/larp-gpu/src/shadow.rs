@@ -136,8 +136,95 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Persistent CPU write-combined mapping for ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// buffers (`Shadow::fed_copy`, `Shadow::uploaded_copy`). Separate from `data`
+    /// so mirrored-shadow refresh/copyback paths never treat this copy as mirrored.
+    direct: *mut u8,
+    /// Bytes accounted against [`DIRECT_MAPPED_BYTES`] (0 for the fed heap).
+    direct_budget: u64,
+    /// Serializes direct CPU WC writes to this buffer (leaf lock).
+    direct_lock: Mutex<()>,
+    /// Number of staged `OWNED_SENDS` copies still queued/in-flight on `copy_queue`
+    /// for this buffer (from `LARP_PRESENT_WAIT=3` overlap fallback); while > 0,
+    /// subsequent writes also go through `OWNED_SENDS` to preserve strict FIFO order.
+    direct_queued: std::sync::atomic::AtomicU32,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+}
+
+/// Upper bound (768 MiB) on total `uploaded_copy` buffers placed in ReBAR
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` memory, preventing excessive mapped BAR usage.
+const DIRECT_MAPPED_MOST: u64 = 768 << 20;
+/// Single-buffer size cap (64 MiB) for `uploaded_copy` direct ReBAR mapping.
+const DIRECT_UPLOADED_MAX_SINGLE: u64 = 64 << 20;
+/// Total `uploaded_copy` bytes currently mapped in `GPU_UPLOAD` memory.
+static DIRECT_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Number of direct ReBAR `uploaded_copy` writes currently executing on CPU threads.
+static DIRECT_UPLOADS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn direct_budget_take(size: u64) -> bool {
+    if !crate::cardmem::may_place(size) {
+        return false;
+    }
+    let prev = DIRECT_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed);
+    if prev.saturating_add(size) > DIRECT_MAPPED_MOST {
+        DIRECT_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+fn direct_budget_release(size: u64) {
+    if size > 0 {
+        DIRECT_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
+/// RAII guard tracking an in-flight direct ReBAR write to an `uploaded_copy`.
+struct DirectUploadGuard;
+
+impl DirectUploadGuard {
+    fn begin() -> Self {
+        DIRECT_UPLOADS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for DirectUploadGuard {
+    fn drop(&mut self) {
+        DIRECT_UPLOADS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Retired along with a submission's `copy_queue` work so `direct_queued` stays
+/// > 0 until the GPU has finished executing the staged `copy_queue` DMA.
+struct DirectQueuedGuard(Arc<Shadow>);
+
+impl Drop for DirectQueuedGuard {
+    fn drop(&mut self) {
+        self.0.direct_queued.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Waits for any in-flight direct ReBAR `uploaded_copy` writes to finish and
+/// flushes CPU write-combining buffers to PCIe before `ExecuteCommandLists`.
+pub(crate) fn sync_direct_uploads() {
+    if DIRECT_MAPPED_BYTES.load(Ordering::Relaxed) == 0
+        && DIRECT_UPLOADS_IN_FLIGHT.load(Ordering::Acquire) == 0
+    {
+        return;
+    }
+    let mut turns = 0u32;
+    while DIRECT_UPLOADS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        turns += 1;
+        match turns {
+            0..=256 => std::hint::spin_loop(),
+            257..=512 => std::thread::yield_now(),
+            _ => std::thread::sleep(std::time::Duration::from_micros(50)),
+        }
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1483,6 +1570,7 @@ impl Drop for Shadow {
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
+        direct_budget_release(self.direct_budget);
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -1762,6 +1850,12 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// Persistent CPU write-combined mapping when backed by ReBAR `GPU_UPLOAD`
+    /// (`null_mut()` otherwise).
+    pub(crate) fn direct(&self) -> *mut u8 {
+        self.direct
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -1979,6 +2073,10 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            direct: std::ptr::null_mut(),
+            direct_budget: 0,
+            direct_lock: Mutex::new(()),
+            direct_queued: std::sync::atomic::AtomicU32::new(0),
             slab: None,
         }
     }
@@ -2090,7 +2188,16 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let h = host()?;
+        let (buffer, heap, mapped) = if crate::perf_flags::opt_heap_gpu_upload()
+            && let Some((buffer, heap, mapped)) =
+                h.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (buffer, heap, mapped)
+        } else {
+            let (buffer, heap) = h.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (buffer, heap, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2098,6 +2205,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.direct = mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
@@ -2204,13 +2312,30 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let h = host()?;
+        let (buffer, direct, direct_budget) = if crate::perf_flags::opt_bufobj_gpu_upload()
+            && size <= DIRECT_UPLOADED_MAX_SINGLE
+            && h.gpu_upload_heap_supported()
+            && direct_budget_take(size)
+        {
+            match h.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true) {
+                Some((buffer, mapped)) => (buffer, mapped, size),
+                None => {
+                    direct_budget_release(size);
+                    (h.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut(), 0)
+                }
+            }
+        } else {
+            (h.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut(), 0)
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.direct = direct;
+        shadow.direct_budget = direct_budget;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3882,7 +4007,55 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// Copies title bytes directly into a ReBAR `GPU_UPLOAD`-mapped `uploaded_copy`.
+/// Caller must hold `shadow.direct_lock` and an active [`DirectUploadGuard`].
+fn direct_upload_held(shadow: &Arc<Shadow>, why: Upload) {
+    let len = shadow.len as usize;
+    // SAFETY: `shadow.direct` is persistently mapped GPU_UPLOAD VRAM of at least `shadow.len` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(shadow.direct, len) };
+    if let Some(object) = &shadow.uploaded {
+        let sent_why = match why {
+            Upload::First => crate::bufobj::Sent::First,
+            Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut beside = vec![0u8; len];
+            if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                beside.fill(0);
+            }
+            into.copy_from_slice(&beside);
+            crate::bufobj::sent(object, sent_why, &beside);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if !crate::safecopy::copy_known(shadow.start as *const u8, shadow.direct, len)
+                && !crate::host::read_title(shadow.start as *const u8, into)
+            {
+                into.fill(0);
+            }
+            crate::bufobj::sent(object, sent_why, into);
+        }
+    }
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let mut queued_direct = false;
+    if !shadow.direct.is_null() {
+        let _direct_guard = shadow.direct_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::host::present_overlap_active()
+            && shadow.direct_queued.load(Ordering::Acquire) == 0
+        {
+            let _in_flight = DirectUploadGuard::begin();
+            direct_upload_held(shadow, why);
+            return;
+        }
+        // Overlap active or an earlier staged upload for this buffer is still
+        // pending/in-flight on `copy_queue`: route through `OWNED_SENDS` in strict
+        // FIFO order and keep `direct_queued > 0` until its submission lands.
+        shadow.direct_queued.fetch_add(1, Ordering::AcqRel);
+        queued_direct = true;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3899,6 +4072,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
+                        if queued_direct {
+                            shadow.direct_queued.fetch_sub(1, Ordering::AcqRel);
+                        }
                         no_upload(shadow);
                         return;
                     }
@@ -4003,6 +4179,12 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
+    drop(s);
+    for send in &sends {
+        if !send.copy.direct.is_null() {
+            crate::host::retire(DirectQueuedGuard(send.copy.clone()));
+        }
+    }
     sends
 }
 
@@ -4028,6 +4210,12 @@ pub(crate) fn owned_sends_upload(number: u64) -> Vec<OwnedSend> {
     OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
     for send in &uploads {
         s.staging.taken(send.arena, number);
+    }
+    drop(s);
+    for send in &uploads {
+        if !send.copy.direct.is_null() {
+            crate::host::retire(DirectQueuedGuard(send.copy.clone()));
+        }
     }
     uploads
 }
@@ -4602,7 +4790,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_first = first && !copy.direct.is_null();
+            let sends = if first && !direct_first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -4619,26 +4808,44 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
-            if let Some(object) = &copy.uploaded {
-                object.first_use();
-            }
-            if let Some(rb) = &copy.readback {
-                rb.copy_made(&copy);
-            }
-            if first && copy.uploaded.is_none() {
-                entry.upload = false;
-            }
-            let old = if stale { entry.shadow.take() } else { None };
-            if old.is_some() {
-                crate::descriptor::stage::changed(key.0, entry.end);
-            }
-            entry.shadow = Some(copy.clone());
-            drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
-            }
+            // For a newly created ReBAR GPU_UPLOAD buffer object, take its leaf
+            // `direct_lock` and bump `DIRECT_UPLOADS_IN_FLIGHT` before publishing
+            // `entry.shadow` so any concurrent `object_written` or `Host::submit`
+            // waits behind its initial direct write.
+            let old = {
+                let direct_first_guard = direct_first.then(|| {
+                    (
+                        DirectUploadGuard::begin(),
+                        copy.direct_lock.lock().unwrap_or_else(|e| e.into_inner()),
+                    )
+                });
+                if let Some(object) = &copy.uploaded {
+                    object.first_use();
+                }
+                if let Some(rb) = &copy.readback {
+                    rb.copy_made(&copy);
+                }
+                if first && copy.uploaded.is_none() {
+                    entry.upload = false;
+                }
+                let old = if stale { entry.shadow.take() } else { None };
+                if old.is_some() {
+                    crate::descriptor::stage::changed(key.0, entry.end);
+                }
+                entry.shadow = Some(copy.clone());
+                drop(map);
+                if let Some(guard) = direct_first_guard {
+                    direct_upload_held(&copy, Upload::First);
+                    drop(guard);
+                } else {
+                    match sends {
+                        Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                        None if first => no_upload(&copy),
+                        None => {}
+                    }
+                }
+                old
+            };
             if let Some(old) = old {
                 crate::host::retire(old);
             }

@@ -117,6 +117,63 @@ fn writes_uav(fields: &Fields, name: &str) -> bool {
     uav && (name.contains("store") || name.contains("atomic"))
 }
 
+/// Whether an instruction reads memory (buffer/image load or atomic, or global load/atomic)
+/// that could observe another CU's UAV write across an `s_barrier`.
+fn reads_memory(fields: &Fields, name: &str) -> bool {
+    let mem = matches!(fields, Fields::Image { .. } | Fields::Buffer { .. })
+        || (matches!(fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_"));
+    mem && (name.contains("load") || name.contains("atomic"))
+}
+
+/// Exact CFG reachability of UAV writes across `s_barrier` instructions.
+struct UavBarrierFlow {
+    /// Sites `(block, inst)` of `s_barrier` instructions reachable after at least
+    /// one `writes_uav` instruction (including across loop back-edges).
+    uav_barriers: HashSet<Site>,
+    /// True iff some CFG path executes `writes_uav` -> `s_barrier` -> `reads_memory`.
+    read_after_uav_barrier: bool,
+}
+
+fn uav_barrier_flow(p: &Program) -> UavBarrierFlow {
+    let n = p.blocks.len();
+    let mut wrote_in = vec![false; n];
+    let mut bar_in = vec![false; n];
+    let mut uav_barriers = HashSet::new();
+    let mut read_after_uav_barrier = false;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            let mut wrote = wrote_in[b];
+            let mut bar = bar_in[b];
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let name = inst.name();
+                if bar && reads_memory(&inst.fields, name) {
+                    read_after_uav_barrier = true;
+                }
+                if name == "s_barrier" && wrote {
+                    uav_barriers.insert((b, i));
+                    bar = true;
+                }
+                if writes_uav(&inst.fields, name) {
+                    wrote = true;
+                }
+            }
+            for succ in p.blocks[b].exit.successors() {
+                if wrote && !wrote_in[succ] {
+                    wrote_in[succ] = true;
+                    changed = true;
+                }
+                if bar && !bar_in[succ] {
+                    bar_in[succ] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    UavBarrierFlow { uav_barriers, read_after_uav_barrier }
+}
+
 /// DXIL barrier mode: group synchronization, plus a UAV memory fence for writes.
 const fn barrier_mode(writes_uavs: bool) -> u32 {
     if writes_uavs { 1 | 2 | 8 } else { 1 | 8 }
@@ -339,6 +396,7 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
+    uav_barrier_flow: UavBarrierFlow,
 }
 
 impl<'a> Fixed<'a> {
@@ -401,10 +459,8 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
+            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| writes_uav(&i.fields, i.name())),
+            uav_barrier_flow: uav_barrier_flow(p),
         }
     }
 
@@ -577,6 +633,8 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// Sites `(block, inst)` of `s_barrier` instructions reachable after a UAV write.
+    uav_barriers: &'a HashSet<Site>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2303,19 +2361,42 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
-/// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
-/// not, and pays for globally coherent UAVs for nothing). The variable is
-/// read once; the host is asked at each call (it is told when the device
-/// is made).
-pub fn coherent_views_enabled() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+/// Mode for `LARP_COHERENT_VIEWS` (#1119):
+/// - `Off` (`0`): never mark UAVs globally coherent.
+/// - `Narrow` (default on AMD, or `2`/`narrow`): mark UAVs globally coherent only in
+///   compute shaders with a CFG path `writes_uav -> s_barrier -> reads_memory`, avoiding
+///   L0/L1 cache bypass in shaders that only store to UAVs after LDS barriers.
+/// - `Broad` (`1`): legacy broad marking for any compute shader with `writes_uav`,
+///   `s_barrier`, and any buffer/image load.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoherentViewsMode {
+    Off,
+    Narrow,
+    Broad,
+}
+
+fn coherent_views_mode() -> CoherentViewsMode {
+    static ASKED: std::sync::OnceLock<Option<CoherentViewsMode>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
-        Ok("0") => Some(false),
-        Ok("1") => Some(true),
+        Ok("0") | Ok("off") | Ok("OFF") => Some(CoherentViewsMode::Off),
+        Ok("1") | Ok("broad") | Ok("BROAD") => Some(CoherentViewsMode::Broad),
+        Ok("2") | Ok("narrow") | Ok("NARROW") => Some(CoherentViewsMode::Narrow),
         _ => None,
     });
-    asked.unwrap_or_else(host_is_amd)
+    asked.unwrap_or_else(|| {
+        if host_is_amd() {
+            CoherentViewsMode::Narrow
+        } else {
+            CoherentViewsMode::Off
+        }
+    })
+}
+
+/// `LARP_COHERENT_VIEWS` (#1119): `0` off, `1` legacy broad mode, unset/`2`/`narrow`
+/// CFG-exact narrow mode on AMD hosts (off on non-AMD). The variable is read once;
+/// the host is asked at each call (it is told when the device is made).
+pub fn coherent_views_enabled() -> bool {
+    coherent_views_mode() != CoherentViewsMode::Off
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
@@ -2894,24 +2975,27 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| writes_uav(&i.fields, i.name()));
+        let writes_uavs = fixed.writes_uavs;
         // A compute program whose threads hand each other data through memory across its group
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
         // on a WGP (two CUs with separate caches), where a read after the barrier can observe
         // stale bytes rewritten by the other CU (tearing NPC mouths in `0aa7934094794dbf`,
-        // #1119). On for AMD hosts; `LARP_COHERENT_VIEWS=0`/`1` forces it. (Ported from
-        // blueoutpost/CNF-Larp-linux-amd.)
-        if matches!(x.native.stage, HwStage::Cs)
-            && writes_uavs
-            && insts().any(|i| i.name() == "s_barrier")
-            && insts().any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && i.name().contains("load")
-            })
-            && coherent_views_enabled()
-        {
-            s.coherent_views = true;
+        // #1119). Default on AMD hosts is `Narrow` (CFG-proven `writes_uav -> s_barrier ->
+        // reads_memory`), avoiding L0/L1 cache bypass in shaders that only store to UAVs after
+        // LDS barriers; `LARP_COHERENT_VIEWS=1` forces legacy broad mode, `=0` disables it.
+        if matches!(x.native.stage, HwStage::Cs) && writes_uavs {
+            s.coherent_views = match coherent_views_mode() {
+                CoherentViewsMode::Off => false,
+                CoherentViewsMode::Narrow => fixed.uav_barrier_flow.read_after_uav_barrier,
+                CoherentViewsMode::Broad => {
+                    insts().any(|i| i.name() == "s_barrier")
+                        && insts().any(|i| {
+                            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                                && i.name().contains("load")
+                        })
+                }
+            };
         }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -3207,6 +3291,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            uav_barriers: &fixed.uav_barrier_flow.uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -7920,7 +8005,13 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = barrier_mode(self.writes_uavs);
+                let needs_uav_fence = match coherent_views_mode() {
+                    CoherentViewsMode::Broad => self.writes_uavs,
+                    CoherentViewsMode::Narrow | CoherentViewsMode::Off => {
+                        self.uav_barriers.contains(&(b, i))
+                    }
+                };
+                let mode = barrier_mode(needs_uav_fence);
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -14786,7 +14877,7 @@ impl<'a> Lower<'a> {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
-                if uav && self.s.coherent_views {
+                if uav && self.s.coherent_views && super::on_wine() {
                     self.written_too(c, h, false);
                 }
                 r
@@ -14800,7 +14891,7 @@ impl<'a> Lower<'a> {
                     68,
                     &[h, index, iu],
                 );
-                if uav && self.s.coherent_views {
+                if uav && self.s.coherent_views && super::on_wine() {
                     self.written_too(c, h, true);
                 }
                 r

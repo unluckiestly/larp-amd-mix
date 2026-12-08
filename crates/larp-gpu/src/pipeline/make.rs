@@ -213,10 +213,11 @@ impl Pending {
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = (compute && !defer_compute) || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
+        let amd_skip = skips_blob_only_on_amd(amd_host(), compute, self.base.is_some(), warming);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming && !amd_skip { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -225,7 +226,7 @@ impl Pending {
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
-            skip,
+            skip || amd_skip,
             || {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -256,10 +257,14 @@ impl Pending {
         );
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
-        if passed_over {
+        if amd_skip {
+            if warmed.is_none() {
+                AMD_SKIPPED_UNASKED.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
         }
-        if skipped {
+        if skipped && !amd_skip {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
@@ -533,6 +538,17 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
     (released, released && skip)
 }
 
+/// Whether [`Pending::make`] leaves a graphics pipeline nothing asked for
+/// and not kept resident (`warming`) unmade on an AMD host, as if passed
+/// over for its blob. AMD's blobs carry no code, only a key into its
+/// driver's own cache, which stops storing at 3 GiB: made for their blobs,
+/// the ~89,000 such pipelines (a few thousand ever drawn) filled it, and the
+/// ones drawn compiled again at their draws. Its first draw makes it.
+/// Compute pipelines and quad mask variants are made as before.
+fn skips_blob_only_on_amd(amd: bool, compute: bool, is_quad_variant: bool, warming: bool) -> bool {
+    amd && warming && !compute && !is_quad_variant
+}
+
 /// Forgets what this thread's last description left for the warm manifest
 /// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
 /// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
@@ -629,6 +645,9 @@ impl SystemCommit {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines nothing asked for, not made for their blob on AMD
+/// ([`skips_blob_only_on_amd`]).
+static AMD_SKIPPED_UNASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -1698,6 +1717,7 @@ fn progress() {
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        amd_skipped_unasked = AMD_SKIPPED_UNASKED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
@@ -2517,9 +2537,13 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    amd_host() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+/// The host's GPU is AMD's ([`crate::host::Host::is_amd`]).
+fn amd_host() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -3391,6 +3415,25 @@ mod tests {
         // The second crash's entry, with the strike before it, lists the key.
         let both = format!("{strike}\n{}\n", format_bad_entry(key, fp, "ended the compiler in two runs"));
         assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
+    }
+
+    #[test]
+    fn amd_skips_only_unasked_graphics_pipelines_made_for_their_blob() {
+        // AMD, graphics, not kept resident and not asked: left unmade.
+        assert!(skips_blob_only_on_amd(true, false, false, true));
+        // Kept resident (drawn, world load, keep_graphics_pipelines) or asked.
+        assert!(!skips_blob_only_on_amd(true, false, false, false));
+        // Compute pipelines and quad mask variants are made as before.
+        assert!(!skips_blob_only_on_amd(true, true, false, true));
+        assert!(!skips_blob_only_on_amd(true, false, true, true));
+        // Other hosts: never.
+        for compute in [false, true] {
+            for quad in [false, true] {
+                for warming in [false, true] {
+                    assert!(!skips_blob_only_on_amd(false, compute, quad, warming));
+                }
+            }
+        }
     }
 
     #[test]

@@ -14,10 +14,11 @@
 
 use crate::object::This;
 
-/// Number of target groups for a large submission (3 groups -> cuts at 25% and 50%).
-const PARTS: usize = 3;
+/// Number of target groups for a large submission (2 groups -> single cut at 50%
+/// weight, balancing CPU/GPU overlap against per-group `heap_scatter` overhead).
+const PARTS: usize = 2;
 /// Minimum total submission weight before splitting is worthwhile.
-const MIN_WEIGHT: u64 = 32;
+const MIN_WEIGHT: u64 = 96;
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -147,7 +148,7 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     if total < MIN_WEIGHT {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 2, total >> 1];
+    let targets: [u64; PARTS - 1] = [total >> 1];
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -203,24 +204,24 @@ mod tests {
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
         let sums: Vec<Summary> = (0..8)
-            .map(|_| Summary { weight: 10, ..Default::default() })
+            .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         let bounds = plan_bounds(&sums);
-        assert_eq!(bounds, vec![0, 2, 4, 8]);
+        assert_eq!(bounds, vec![0, 4, 8]);
     }
 
     #[test]
     fn refuses_cut_when_suffix_has_run_or_overlapping_write() {
         // Suffix with `Step::Run` blocks all cuts before it.
         let mut sums: Vec<Summary> = (0..8)
-            .map(|_| Summary { weight: 10, ..Default::default() })
+            .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         sums[7].run = true;
         assert_eq!(plan_bounds(&sums), vec![0, 8]);
 
         // Suffix title write overlapping prefix read blocks the cut.
         let mut sums2: Vec<Summary> = (0..4)
-            .map(|_| Summary { weight: 16, ..Default::default() })
+            .map(|_| Summary { weight: 32, ..Default::default() })
             .collect();
         sums2[0].reads.push((0, 0x1000, 0x2000, K_COPY));
         sums2[3].title_writes.push((0x1800, 0x2800));
@@ -229,7 +230,7 @@ mod tests {
         // Suffix refresh of another copy overlapping prefix GPU write blocks cut,
         // while same-copy refresh allows cut.
         let mut sums3: Vec<Summary> = (0..4)
-            .map(|_| Summary { weight: 16, ..Default::default() })
+            .map(|_| Summary { weight: 32, ..Default::default() })
             .collect();
         sums3[0].writes.push((0xAAA, 0x4000, 0x5000));
         sums3[3].reads.push((0xBBB, 0x4000, 0x5000, K_REFRESH));

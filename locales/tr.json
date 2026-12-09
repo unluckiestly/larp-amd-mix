@@ -378,6 +378,7 @@
         "setting.small_cull_threshold.label": "Küçük nesne eleme",
         "setting.ssro_sample_count.about": "Ekran alanı yansıma ve oklüzyon örnek sayısı.",
         "setting.ssro_sample_count.label": "SSRO örnekleri",
+        "setting.start_reason.bvh_quality": "ışın izleme BVH kademeleri başlangıçta veya kare sıfırlamasında yeniden oluşturulur",
         "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",
         "setting.start_reason.no_upscaler_or_reset": "DLSS ve FSR yok veya kare sıfırlama hook'u yok",
         "setting.start_reason.resolution": "oyun penceresini ve arka tamponlarını başlangıçta bir kez bu boyutta oluşturur",

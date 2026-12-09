@@ -369,6 +369,7 @@
         "setting.small_cull_threshold.label": "Próg pomijania małych obiektów",
         "setting.ssro_sample_count.about": "Liczba próbek odbić i okluzji w przestrzeni ekranu.",
         "setting.ssro_sample_count.label": "Próbki odbić i okluzji",
+        "setting.start_reason.bvh_quality": "poziomy BVH śledzenia promieni są odbudowywane przy uruchomieniu lub resecie klatki",
         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",

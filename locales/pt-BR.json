@@ -369,6 +369,7 @@
         "setting.small_cull_threshold.label": "Descarte de objetos pequenos",
         "setting.ssro_sample_count.about": "Amostras do reflexo e da oclusão em espaço de tela.",
         "setting.ssro_sample_count.label": "Amostras em espaço de tela",
+        "setting.start_reason.bvh_quality": "os níveis de BVH do ray tracing são reconstruídos na inicialização ou em uma reinicialização de quadro",
         "setting.start_reason.no_update_hook": "sem hook da condição de atualização do gerenciador de configurações",
         "setting.start_reason.no_upscaler_or_reset": "não há DLSS nem FSR, ou não há hook de reinício de quadros do jogo",
         "setting.start_reason.resolution": "o jogo cria a janela e os back buffers neste tamanho uma vez, na inicialização",

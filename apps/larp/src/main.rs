@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod header;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -259,6 +260,8 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // The log's first lines: which larp this is and what it runs on.
+            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -364,6 +367,57 @@ mod tests {
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
     }
+}
+
+/// `larp run`'s options in words, for the log's `launch` line: the ones
+/// given, without the title's path or its arguments' text.
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = Vec::new();
+    match console {
+        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
+        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
+        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
+    }
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn run_options_are_said_without_the_titles_path() {
+    assert_eq!(
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        "--console series-s --execute --card-budget 6144"
+    );
+    assert_eq!(
+        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+    );
 }
 
 fn describe_game_dir(path: Option<&std::path::Path>) -> String {

@@ -288,14 +288,20 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // Start only after setup succeeds, immediately before title code can run.
-    // The guard joins its worker before the mapped image is released.
+    // The guards join their workers before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    let _weather_fix = crate::weather::start(
+        &hash,
+        image.base(),
+        larp_hle::runtime::title().storage.clone(),
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_weather_fix);
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())

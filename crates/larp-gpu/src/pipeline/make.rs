@@ -705,7 +705,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
-                    wait_for(p, frame);
+                    // Keep synchronous waits for every compute and skin-bake
+                    // pipeline (`lasting()`) and during initial world load
+                    // (`!PHASES_DONE` or `< 120` gameplay frames). Once in
+                    // gameplay, non-lasting graphics pipelines allow a bounded
+                    // 1-frame miss (`dropped_once`, or repeated async skips when
+                    // `LARP_ASYNC_PIPELINES=1`) so background workers compile them
+                    // without multi-second driving stalls.
+                    let async_ok = should_skip_wait_in_play(
+                        p.lasting(),
+                        world_loaded(),
+                        p.dropped_once.load(Ordering::Relaxed),
+                        async_pipelines_opt_in(),
+                    );
+                    if async_ok {
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    } else {
+                        wait_for(p, frame);
+                    }
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -788,6 +805,105 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// Gameplay frames (>= 500 draws) rendered in the current world. Once a world
+/// has finished loading (120 gameplay frames), non-lasting graphics pipelines
+/// build asynchronously on background workers. Returning to a menu/loading
+/// screen (3 consecutive <500-draw windows) resets the counter so a newly
+/// loaded world/mission gets synchronous first-frame waits again.
+static GAMEPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
+static NON_GAMEPLAY_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
+    GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    if NON_GAMEPLAY_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn world_loaded() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
+}
+
+fn async_pipelines_opt_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_ASYNC_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+fn should_skip_wait_in_play(lasting: bool, loaded: bool, dropped_once: bool, repeat_opt_in: bool) -> bool {
+    !lasting && loaded && (repeat_opt_in || !dropped_once)
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{
+        GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, note_gameplay_frames, note_non_gameplay_window,
+        should_skip_wait_in_play, world_loaded,
+    };
+    use std::sync::{Mutex, atomic::Ordering};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetGuard {
+        prev_frames: u64,
+        prev_non_gp: u64,
+        prev_phases: bool,
+    }
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            GAMEPLAY_FRAMES.store(self.prev_frames, Ordering::Relaxed);
+            NON_GAMEPLAY_WINDOWS.store(self.prev_non_gp, Ordering::Relaxed);
+            PHASES_DONE.store(self.prev_phases, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetGuard {
+            prev_frames: GAMEPLAY_FRAMES.swap(0, Ordering::Relaxed),
+            prev_non_gp: NON_GAMEPLAY_WINDOWS.swap(0, Ordering::Relaxed),
+            prev_phases: PHASES_DONE.swap(false, Ordering::Relaxed),
+        };
+
+        // Even >=120 high-draw frames before PHASES_DONE must not unlock async skips.
+        note_gameplay_frames(150);
+        assert!(!world_loaded());
+
+        PHASES_DONE.store(true, Ordering::Relaxed);
+        assert!(world_loaded());
+
+        note_non_gameplay_window();
+        note_non_gameplay_window();
+        assert!(world_loaded());
+        note_non_gameplay_window();
+        assert!(!world_loaded());
+
+        note_gameplay_frames(60);
+        assert!(!world_loaded());
+        note_gameplay_frames(60);
+        assert!(world_loaded());
+    }
+
+    #[test]
+    fn pending_non_lasting_pipeline_bounds_drops_unless_opted_in() {
+        assert!(!should_skip_wait_in_play(false, false, false, false));
+        assert!(!should_skip_wait_in_play(true, true, false, true));
+        // Default: bounded to first miss (dropped_once == false), waits on second use.
+        assert!(should_skip_wait_in_play(false, true, false, false));
+        assert!(!should_skip_wait_in_play(false, true, true, false));
+        // Opt-in (LARP_ASYNC_PIPELINES=1): allows repeated async misses while pending.
+        assert!(should_skip_wait_in_play(false, true, true, true));
+    }
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,

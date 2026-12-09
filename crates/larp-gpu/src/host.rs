@@ -15709,6 +15709,11 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        if draws >= 500.0 {
+            crate::pipeline::note_gameplay_frames(u64::from(self.frames));
+        } else {
+            crate::pipeline::note_non_gameplay_window();
+        }
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {

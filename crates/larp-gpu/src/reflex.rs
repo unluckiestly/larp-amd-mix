@@ -369,7 +369,7 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
 /// Streamline PCL frame markers active (required by DLSS Frame Generation) while
 /// allowing one queued frame ahead so copy-queue work can overlap with graphics
 /// work instead of waiting behind the pre-tick sleep.
-fn sleep_enabled() -> bool {
+pub(crate) fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());

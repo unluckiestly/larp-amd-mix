@@ -15328,10 +15328,128 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+fn parse_swapchain_buffers(raw: Option<&str>) -> Option<u32> {
+    raw?.trim().parse::<u32>().ok().map(|n| n.clamp(2, 4))
+}
+
+fn swapchain_buffers_override() -> Option<u32> {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let parsed = parse_swapchain_buffers(std::env::var("LARP_SWAPCHAIN_BUFFERS").ok().as_deref());
+        if let Some(buffers) = parsed {
+            tracing::info!(buffers, "swap chain: BufferCount overridden via LARP_SWAPCHAIN_BUFFERS");
+        }
+        parsed
+    })
+}
+
+/// The most presented frames [`max_frame_latency`] lets stay in flight. A
+/// flip-model swap chain needs one buffer per frame in flight, one on
+/// screen and one to draw into (`in flight + 2`), and [`buffers`] makes at
+/// most 4 outside Streamline's frame generation, so the cap is 2.
+const MAX_FRAME_LATENCY_CAP: usize = 2;
+
+fn parse_max_frame_latency(raw: Option<&str>, reflex_unpaced: bool) -> Option<usize> {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
+        Some(v) if !v.is_empty() => v
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.clamp(1, MAX_FRAME_LATENCY_CAP))
+            .or_else(|| reflex_unpaced.then_some(1)),
+        _ => reflex_unpaced.then_some(1),
+    }
+}
+
+/// Maximum number of previously presented frames allowed to stay in flight on
+/// the GPU when presenting to a real window without Reflex's pre-tick sleep
+/// (`LARP_MAX_FRAME_LATENCY`: `0`/`off` disables; `1..=2` overrides; defaults
+/// to `1` when `!reflex::sleep_enabled()`).
+fn max_frame_latency() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let reflex_unpaced = !crate::reflex::sleep_enabled();
+        let raw = std::env::var("LARP_MAX_FRAME_LATENCY").ok();
+        let cap = parse_max_frame_latency(raw.as_deref(), reflex_unpaced);
+        if let Some(max_in_flight) = cap {
+            tracing::info!(
+                max_in_flight,
+                reflex_unpaced,
+                "swap chain: D3D12 submission-fence pacer active (CPU/GPU overlap with bounded frame latency)"
+            );
+        }
+        cap
+    })
+}
+
+fn resolve_swapchain_buffers(
+    slfg_buffers: Option<u32>,
+    dlssfg_asked: u32,
+    explicit_override: Option<u32>,
+    reflex_unpaced: bool,
+    latency_cap: Option<usize>,
+) -> u32 {
+    if let Some(n) = slfg_buffers {
+        n
+    } else if dlssfg_asked > 0 {
+        4
+    } else if let Some(n) = explicit_override {
+        // The override may ask for more than the pacer needs, never less:
+        // with the pacer on, fewer than `in flight + 2` buffers is the
+        // starved flip queue this path exists to avoid.
+        latency_cap.map_or(n, |lat| n.max((lat as u32 + 2).min(4)))
+    } else if reflex_unpaced || latency_cap.is_some() {
+        // One buffer per frame in flight, one on screen, one to draw into.
+        latency_cap.map_or(3, |lat| (lat as u32 + 2).clamp(3, 4))
+    } else {
+        BUFFERS
+    }
+}
+
+fn prune_landed_present_flights(flights: &mut std::collections::VecDeque<u64>, finished: u64) {
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
+}
+
+fn pop_excess_present_flight(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+    max_in_flight: usize,
+) -> Option<u64> {
+    prune_landed_present_flights(flights, finished);
+    if max_in_flight == 0 {
+        return None;
+    }
+    (flights.len() >= max_in_flight).then(|| flights.pop_front()).flatten()
+}
+
+/// The swap chain's back buffers: [`BUFFERS`], `3` when Reflex pre-tick sleep
+/// is disabled (`LARP_REFLEX_SLEEP=0`, preventing 2-buffer DXGI flip-queue
+/// starvation while `Presenter::present_flights` paces latency), 4 when frame
+/// generation is asked for, or more where Streamline's frame generation owns it
+/// (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    let slfg_buffers = crate::slfg::ready().then(crate::slfg::buffers);
+    let dlssfg_asked = crate::dlssfg::asked_count();
+    let reflex_unpaced = !crate::reflex::sleep_enabled();
+    let asked = swapchain_buffers_override();
+    let buffers = resolve_swapchain_buffers(slfg_buffers, dlssfg_asked, asked, reflex_unpaced, max_frame_latency());
+    if slfg_buffers.is_none()
+        && dlssfg_asked == 0
+        && let Some(asked) = asked
+        && asked < buffers
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                asked,
+                buffers,
+                "swap chain: LARP_SWAPCHAIN_BUFFERS is below what the frame-latency pacer needs (frames in flight + 2) and was raised (said once)"
+            );
+        });
+    }
+    buffers
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -15464,6 +15582,10 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Submission numbers of previously presented frames kept to bound GPU
+    /// frame latency (`LARP_MAX_FRAME_LATENCY`) when Reflex pre-tick sleep is
+    /// disabled (`LARP_REFLEX_SLEEP=0`).
+    present_flights: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -18154,12 +18276,14 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            p.present_flights.clear();
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            let buffer_count = buffers();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffer_count, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -18315,6 +18439,24 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
+                let pace_window = !streamline && crate::dlssfg::asked_count() == 0;
+                if pace_window {
+                    if let Some(max_in_flight) = max_frame_latency() {
+                        loop {
+                            let finished = FINISHED.load(Ordering::Acquire);
+                            let Some(oldest) =
+                                pop_excess_present_flight(&mut p.present_flights, finished, max_in_flight)
+                            else {
+                                break;
+                            };
+                            relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                        }
+                    } else {
+                        p.present_flights.clear();
+                    }
+                } else {
+                    p.present_flights.clear();
+                }
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
@@ -18323,6 +18465,9 @@ impl Host {
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
                     crate::slfg::after_present();
+                }
+                if pace_window && flown != 0 && max_frame_latency().is_some() {
+                    p.present_flights.push_back(flown);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -18499,6 +18644,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                present_flights: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
             })
@@ -20665,5 +20811,74 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod present_pacer_tests {
+    use std::collections::VecDeque;
+
+    use super::{
+        parse_max_frame_latency, parse_swapchain_buffers, pop_excess_present_flight,
+        resolve_swapchain_buffers,
+    };
+
+    #[test]
+    fn swapchain_buffers_scale_to_three_when_reflex_sleep_is_disabled() {
+        assert_eq!(resolve_swapchain_buffers(None, 0, None, false, None), 2);
+        assert_eq!(resolve_swapchain_buffers(None, 0, None, true, Some(1)), 3);
+        assert_eq!(resolve_swapchain_buffers(None, 0, None, true, None), 3);
+        // Every in-flight cap the variable can give has its `cap + 2` buffers.
+        for cap in 1..=super::MAX_FRAME_LATENCY_CAP {
+            assert_eq!(
+                resolve_swapchain_buffers(None, 0, None, true, Some(cap)),
+                cap as u32 + 2,
+                "cap {cap}"
+            );
+            assert_eq!(resolve_swapchain_buffers(None, 0, None, false, Some(cap)), cap as u32 + 2);
+        }
+        // An override below what the pacer needs is raised to it (cap + 2);
+        // with the pacer off it is taken as given.
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(1)), 3);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(2)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(3), true, Some(2)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(4), true, Some(1)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), false, None), 2);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, None), 2);
+        assert_eq!(resolve_swapchain_buffers(None, 1, Some(2), true, Some(1)), 4);
+        assert_eq!(resolve_swapchain_buffers(Some(5), 1, Some(2), true, Some(1)), 5);
+        assert_eq!(parse_swapchain_buffers(Some("3")), Some(3));
+        assert_eq!(parse_swapchain_buffers(Some("9")), Some(4));
+        assert_eq!(parse_swapchain_buffers(Some("1")), Some(2));
+        assert_eq!(parse_swapchain_buffers(None), None);
+    }
+
+    #[test]
+    fn max_frame_latency_parses_defaults_and_overrides() {
+        assert_eq!(parse_max_frame_latency(None, false), None);
+        assert_eq!(parse_max_frame_latency(None, true), Some(1));
+        assert_eq!(parse_max_frame_latency(Some("0"), true), None);
+        assert_eq!(parse_max_frame_latency(Some("off"), true), None);
+        assert_eq!(parse_max_frame_latency(Some("2"), false), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("1"), true), Some(1));
+        // More than two in flight would need more buffers than are made.
+        assert_eq!(parse_max_frame_latency(Some("3"), true), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("9"), true), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("9"), false), Some(2));
+    }
+
+    #[test]
+    fn present_flight_queue_waits_only_for_unretired_prior_frames() {
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 12, 1), Some(20));
+        assert!(flights.is_empty());
+
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 25, 1), None);
+        assert!(flights.is_empty());
+
+        let mut flights = VecDeque::from([10, 20]);
+        assert_eq!(pop_excess_present_flight(&mut flights, 12, 2), None);
+        assert_eq!(flights.len(), 1);
     }
 }

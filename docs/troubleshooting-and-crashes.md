@@ -176,5 +176,34 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
+
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### What the first lines of `play.log` say
+
+Each run starts its log with which larp it is and what it runs on, so a report can be read without asking:
+
+```
+larp           build v1.3.0-amd (AMD build), commit 0123456789ab
+exe            larp.exe 41234432 bytes, SHA-256 <64 hex digits>
+os             Windows 10.0 build 26100
+cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
+memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
+launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> ...
+```
+
+- `larp`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
+- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `larp.exe`.
+- `os`: under Wine or Proton it names Wine's version and the host's kernel.
+- `launch`: the options of `larp run` and every `LARP_*` variable set. A variable whose value is a path is listed by name only.
+- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
+
+No computer name, account name or serial number is written.
+
+### "does not translate" lines
+
+`shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.

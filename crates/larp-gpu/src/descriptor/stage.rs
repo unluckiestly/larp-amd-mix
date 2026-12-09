@@ -3010,6 +3010,9 @@ mod tests {
     }
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        let view = View::Constant(0, 256);
+        // As `make_kept` fills it.
+        let is_texture = super::super::host::is_texture_view(&view);
         Arc::new(Kept {
             staged: Staged {
                 slot: 0,
@@ -3018,7 +3021,8 @@ mod tests {
                 #[cfg(feature = "diagnostics")]
                 why: 0,
             },
-            view: View::Constant(0, 256),
+            view,
+            is_texture,
             key,
             range,
             stamp: 0,

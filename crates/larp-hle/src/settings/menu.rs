@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -171,6 +172,8 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
     swallow: Option<Swallow>,
+    /// A DLSS frame generation selection waiting for MFG consent.
+    mfg_offer: Option<(usize, Pick)>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -178,6 +181,17 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+}
+
+static MFG_ACTIVATION_CHECK: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Registers the launcher check for installed MFG and Streamline files.
+pub fn set_mfg_activation_check(check: fn() -> bool) {
+    let _ = MFG_ACTIVATION_CHECK.set(check);
+}
+
+pub(super) fn mfg_offer_open(s: &State) -> bool {
+    s.menu.mfg_offer.is_some()
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -539,6 +553,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.mfg_offer = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -568,6 +583,23 @@ fn keep_cursor_in_view(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if let Some((o, to)) = s.menu.mfg_offer {
+        if act & BACK != 0 {
+            s.menu.mfg_offer = None;
+            s.menu.note = None;
+        } else if act & CONFIRM != 0 {
+            s.menu.mfg_offer = None;
+            let key = match schedule_mfg(s, o, to) {
+                Ok(()) => "menu.mfg.saved",
+                Err(e) => {
+                    println!("settings       menu: MFG Unlocker settings not saved ({e})");
+                    "menu.mfg.save_failed"
+                }
+            };
+            s.menu.note = Some(larp_core::i18n::text(key).to_owned());
+        }
+        return;
+    }
     if !classic(s) {
         super::look::act_on(s, act);
         return;
@@ -871,6 +903,9 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    if s.menu.open && offer_mfg(s, o, to) {
+        return;
+    }
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -913,6 +948,135 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+}
+
+fn requests_dlss_fg(generator: Option<f64>, generation: Option<f64>) -> bool {
+    generator == Some(1.0) && generation.is_some_and(|count| count > 0.0)
+}
+
+/// Consumes an explicit request for unsupported DLSS FG on RTX 20/30.
+fn offer_mfg(s: &mut State, o: usize, to: Pick) -> bool {
+    use larp_gpu::{dlssfg, mfg};
+
+    let changed = &s.opts[o];
+    if !matches!(changed.def.target, Target::FrameGenerator | Target::FrameGeneration)
+        || to.is_none()
+        || changed.env.is_some()
+        || mfg::arch() != mfg::Arch::AmpereTuring
+        || dlssfg::dlss_available()
+    {
+        return false;
+    }
+    let pending = |target| {
+        let opt = s.opts.iter().find(|opt| opt.def.target == target)?;
+        let pick = if changed.def.target == target { to } else { opt.wanted };
+        opt.env.as_ref().map(|(_, n)| *n).or_else(|| pick.map(|i| opt.def.choices[i].value))
+    };
+    if !requests_dlss_fg(pending(Target::FrameGenerator), pending(Target::FrameGeneration)) {
+        return false;
+    }
+    let backend_fixed = super::extra::start("fg_backend").is_some_and(super::extra::fixed)
+        && !std::env::var("LARP_FG_BACKEND")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl"));
+    let enable_fixed_off = super::extra::start("mfg_unlocker").is_some_and(super::extra::fixed)
+        && !mfg::enabled();
+    let key = if backend_fixed || enable_fixed_off {
+        "menu.mfg.launcher_fixed"
+    } else if mfg::enabled() || mfg::external_loaded() {
+        "menu.mfg.unavailable"
+    } else if value(s, "mfg_unlocker").as_deref() == Some("1") {
+        "menu.mfg.saved"
+    } else if !MFG_ACTIVATION_CHECK.get().is_some_and(|check| check()) {
+        "menu.mfg.files_needed"
+    } else {
+        s.menu.mfg_offer = Some((o, to));
+        "menu.mfg.confirm"
+    };
+    s.menu.note = Some(larp_core::i18n::text(key).to_owned());
+    true
+}
+
+/// Keep the confirmed choice for the next boot. The running renderer stays
+/// on its current settings until the startup loader can supply Streamline.
+fn schedule_mfg(s: &mut State, o: usize, to: Pick) -> std::io::Result<()> {
+    let mut menu = values(s);
+    menu.insert("mfg_unlocker".to_owned(), "1".to_owned());
+    let menu_text: String = menu.iter().map(|(key, value)| format!("{key} = {value}\n")).collect();
+    let def = s.opts[o].def;
+    let text = to.map_or("default", |i| def.choices[i].text);
+    let previous = s.file.text();
+    let mut next = file::File::parse(&previous);
+    next.set(def.key, text, def.page);
+    save(&s.path, &next.text())?;
+    if let Err(err) = save(&super::menu_path(&s.path), &menu_text) {
+        if let Err(rollback) = save(&s.path, &previous) {
+            s.file = next;
+            s.opts[o].wanted = to;
+            return Err(std::io::Error::other(format!("{err}; setting rollback failed ({rollback})")));
+        }
+        return Err(err);
+    }
+    s.file = next;
+    s.opts[o].wanted = to;
+    s.menu.values = Some(menu);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_consent_prompt_requires_explicit_dlss_and_enabled_generation() {
+    assert!(requests_dlss_fg(Some(1.0), Some(1.0)));
+    assert!(!requests_dlss_fg(None, Some(1.0)));
+    assert!(!requests_dlss_fg(Some(2.0), Some(1.0)));
+    assert!(!requests_dlss_fg(Some(1.0), Some(0.0)));
+    assert!(!requests_dlss_fg(Some(1.0), None));
+}
+
+#[cfg(test)]
+#[test]
+fn mfg_consent_saves_the_next_boot_choice_only_on_confirm() {
+    let scratch = std::env::temp_dir().join(format!("larp-mfg-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let path = scratch.join("settings.ini");
+    let def = larp_game::settings::SETTINGS
+        .iter()
+        .find(|def| def.target == Target::FrameGenerator)
+        .unwrap();
+    let mut s = State {
+        path: path.clone(),
+        file: file::File::parse(""),
+        opts: vec![super::Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        }],
+        menu: Menu::default(),
+        manager: None,
+        live: true,
+        applied: false,
+    };
+
+    s.menu.mfg_offer = Some((0, Some(0)));
+    act_on(&mut s, BACK);
+    assert!(!mfg_offer_open(&s));
+    assert!(!path.exists());
+    assert!(!super::menu_path(&path).exists());
+
+    s.menu.mfg_offer = Some((0, Some(0)));
+    act_on(&mut s, CONFIRM);
+    assert!(!mfg_offer_open(&s));
+    assert_eq!(s.opts[0].wanted, Some(0));
+    assert_eq!(s.opts[0].running, None);
+    assert_eq!(value(&s, "mfg_unlocker").as_deref(), Some("1"));
+    assert_eq!(value(&s, "fg_backend"), None);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("frame_generator = dlss"));
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(super::menu_path(&path)).unwrap();
+    std::fs::remove_dir(scratch).unwrap();
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

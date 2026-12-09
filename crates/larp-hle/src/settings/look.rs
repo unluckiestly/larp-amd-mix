@@ -258,11 +258,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
-        Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
-            }
-        }
+        Item::Opt(o) => menu::change(s, o, menu::pick(to)),
         Item::Style => {
             if (to == 1) != menu::classic(s) {
                 menu::switch_style(s);
@@ -876,7 +872,7 @@ fn view(s: &State) -> View {
         notes,
         foot_note,
         pad: s.menu.look.pad,
-        ask_reset: s.menu.look.ask_reset,
+        ask_reset: s.menu.look.ask_reset || menu::mfg_offer_open(s),
         see: menu::see(s),
         text: text_size(s).2,
         words: Words {
@@ -888,8 +884,8 @@ fn view(s: &State) -> View {
                 (upper(t("look.foot.select"), chinese), 'A'),
                 (upper(t("look.foot.back"), chinese), 'B'),
             ],
-            reset_title: upper(t("look.reset.title"), chinese),
-            reset_text: t("look.reset.text").to_owned(),
+            reset_title: upper(t(if menu::mfg_offer_open(s) { "look.mfg.title" } else { "look.reset.title" }), chinese),
+            reset_text: t(if menu::mfg_offer_open(s) { "look.mfg.text" } else { "look.reset.text" }).to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
         },

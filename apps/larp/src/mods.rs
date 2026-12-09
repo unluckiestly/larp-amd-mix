@@ -418,11 +418,25 @@ pub fn load_mods() {
     });
 }
 
+/// A known MFG location and the Streamline runtime are available for the next launch.
+fn external_mfg_ready() -> bool {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("winmm.dll")));
+    // A generic winmm.dll beside the executable may be a different mod.
+    mfg_candidates()
+        .iter()
+        .find(|path| path.is_file())
+        .is_some_and(|path| Some(path) != beside.as_ref())
+        && larp_hle::slfg::find_runtime().is_ok()
+}
+
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
+    larp_hle::settings::set_mfg_activation_check(external_mfg_ready);
     load_mfg();
     load_winmm(host.shown_as());
     load_mods();

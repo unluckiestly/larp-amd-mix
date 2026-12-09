@@ -216,6 +216,11 @@ fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
+/// Whether the current runtime offers DLSS frame generation specifically.
+pub fn dlss_available() -> bool {
+    can(Generator::Dlss)
+}
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {

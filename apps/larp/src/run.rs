@@ -234,8 +234,6 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::frame_item_lookup(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
-    // The weather season following the story chapters (LARP_WEATHER=chapters, opt-in).
-    crate::weather_chapters::install_if_asked(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -260,6 +258,9 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -288,20 +289,14 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // Start only after setup succeeds, immediately before title code can run.
-    // The guards join their workers before the mapped image is released.
+    // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
-    let _weather_fix = crate::weather::start(
-        &hash,
-        image.base(),
-        larp_hle::runtime::title().storage.clone(),
-    );
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    drop(_weather_fix);
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())

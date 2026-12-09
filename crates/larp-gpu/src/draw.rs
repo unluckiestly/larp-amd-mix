@@ -1700,24 +1700,6 @@ struct Picked {
     entry: Option<u32>,
 }
 
-impl Picked {
-    /// Whether `self` and `other` say the same of a slot: the same copy
-    /// (the same `Shadow`, by address, as [`Picks`]' spans key it) and
-    /// range, the same watched memory and the same entry. Taking a slot
-    /// that says the same and putting it back leaves [`Picks`] as it was.
-    fn same(&self, other: &Picked) -> bool {
-        self.watch == other.watch
-            && self.entry == other.entry
-            && match (&self.copy, &other.copy) {
-                (None, None) => true,
-                (Some((a, a_from, a_to)), Some((b, b_from, b_to))) => {
-                    std::sync::Arc::ptr_eq(a, b) && (a_from, a_to) == (b_from, b_to)
-                }
-                _ => false,
-            }
-    }
-}
-
 #[cfg(test)]
 mod picked_same_tests {
     use super::Picked;

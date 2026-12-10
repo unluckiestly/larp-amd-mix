@@ -288,6 +288,16 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    // Intel's swap chain generates in this run (`crate::xefg`, chosen at the start): the F10 entries for frame
+    // generation wait until a run without it.
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((version, shown)) => {
+                format!("Intel XeSS {version} {shown}x generates (chosen at the start); these entries count in a run without it.")
+            }
+            None => "Intel XeSS frame generation is on (chosen at the start), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -1106,8 +1116,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's (`crate::slfg`) and Intel's (`crate::xefg`) frame generation tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2281,6 +2291,10 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if crate::xefg::presents() {
+        // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -3083,6 +3097,48 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         keep: inputs.lease.streamline(STREAMLINE_PRESENT.load(Relaxed)),
     })
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
+/// and motion vectors, the part of the motion vectors used, their scale, the jitter, a reset, the flags, the camera
+/// as world-to-view and view-to-clip matrices (row vectors, row-major) if the title's record is its camera, and the
+/// claim on the copies, to be held on the list Intel's swap chain records its reads into. From MrEikka/jaxe via
+/// iceboerg00/larp-amd.
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    pub(crate) claim: Box<dyn std::any::Any + Send>,
+}
+
+/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i.camera.as_ref().and_then(|c| View::of(c, &i)).map(|v| (single(&v.from_world), single(&v.to_clip)));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+        // Unretired: the pair stays claimed until the list holding this is reset.
+        claim: Box::new(i.lease),
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 impl ForStreamline {
     /// Leave camera motion to the title's vectors, as in Darner. Using the

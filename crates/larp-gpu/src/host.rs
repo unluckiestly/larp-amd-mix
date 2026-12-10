@@ -18365,6 +18365,34 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // Intel's swap chain is told the HUD-less picture's state as a legacy one (COPY_SOURCE) and moves it with
+            // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
+            // `read` leaves subresources whose layout merely allows a copy where they are, and a legacy barrier from a
+            // state the texture is not in is undefined. Taken there for the tag and back before `unread`.
+            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
+                shown
+                    .layouts()
+                    .into_iter()
+                    .filter(|&(_, layout)| {
+                        layout != crate::barriers::LAYOUT_COPY_SOURCE
+                            && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    })
+                    .map(|(sub, layout)| crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[0]).collect::<Vec<_>>());
+            }
+            // XeSS frame generation (`crate::xefg`): the frame's inputs, with the picture before the interface planes
+            // as the HUD-less one. Copied whole, that is the game's picture; else the back buffer once the first plane
+            // is drawn on it scaled, below (Intel's swap chain takes no HUD-less picture of another size).
+            if whole {
+                if let Some(claim) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                    copy.hold(claim);
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -18381,6 +18409,10 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    // Taken now (valid only now), before the interface planes go over it; left as a render target.
+                    if let Some(claim) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                        copy.hold(claim);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -18410,6 +18442,9 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -18439,7 +18474,8 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
-                let pace_window = !streamline && crate::dlssfg::asked_count() == 0;
+                // Intel's swap chain (`crate::xefg`) paces its frames itself, as Streamline's does.
+                let pace_window = !streamline && !crate::xefg::presents() && crate::dlssfg::asked_count() == 0;
                 if pace_window {
                     if let Some(max_in_flight) = max_frame_latency() {
                         loop {
@@ -18462,7 +18498,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::xefg::after_present();
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -18570,23 +18608,31 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // Intel's XeSS frame generation swap chain where it is asked for and can be
+            // made (`crate::xefg`): it shows and paces the frames it generates itself.
+            let intel = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc);
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
+            let proxied = if intel.is_some() {
+                None
+            } else {
+                crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                })
+            };
+            let swap_chain = match (intel, proxied) {
+                (Some(intel), _) => intel,
+                (None, Some(Ok(swap_chain))) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
-                Some(Err(e)) => {
+                (None, Some(Err(e))) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
                     factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
+                (None, None) => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };

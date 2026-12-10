@@ -163,10 +163,13 @@ fn wanted() -> bool {
 ///   (`generated_each() != 0`);
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
-///   generates at each present without a count of ours.
+///   generates at each present without a count of ours;
+/// - Intel's XeSS swap chain presents (`xefg::presents()`): its own XeLL
+///   reduces latency, so no second one.
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || crate::xefg::presents()
 }
 
 /// The driver's interface, or why there is none; looked for at the first

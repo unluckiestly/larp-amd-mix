@@ -65,9 +65,9 @@ use std::time::{Duration, Instant};
 use larp_loader::callhook::{self, Regs};
 
 /// Whether the fix is on where the settings file and `LARP_WEATHER_FIX`
-/// say nothing. Off: no run on a save that has the stuck weather is known
-/// yet (see `docs/weather.md`).
-pub const DEFAULT_ON: bool = false;
+/// say nothing. On in amd-mix: the hook places itself only on the verified
+/// 1.0.2.1 code (see `docs/weather.md`).
+pub const DEFAULT_ON: bool = true;
 
 /// The retail build these offsets are for (1.0.2.1, the BLAKE3 of the exe).
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";

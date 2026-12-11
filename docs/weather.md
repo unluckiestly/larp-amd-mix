@@ -2,7 +2,7 @@
 
 The title's weather can stay on one preset (usually clear and sunny), and its season on the first chapter's
 winter, for a whole playthrough. It is the title's own behaviour, on the consoles as here, and the layer does not
-cause it. The `weather_fix` option puts three things right. It is **off by default** and experimental.
+cause it. The `weather_fix` option puts three things right. It is **on by default** in amd-mix and experimental.
 
 ## Turning it on
 

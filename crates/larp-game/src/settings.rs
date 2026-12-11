@@ -99,7 +99,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("title"),
             Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
-            Target::WeatherFix => Some("off"),
+            Target::WeatherFix => Some("on"),
         }
     }
 

@@ -1,3 +1,5 @@
+> **This is larp amd-mix**, a personal AMD (RDNA4) branch tested on one RX 9070 XT machine. See [AMD-MIX.md](AMD-MIX.md) for what was tested, how to install, and what differs. The text below is upstream's README.
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
